@@ -60,16 +60,12 @@ def locked():
 
 def records():
     names = {p.parent.name for p in (STATE / 'metadata').glob('*/session.json')}
-    names.update(p.parent.name for p in (STATE / 'sessions').glob('*/session.json'))
     return [record(name) for name in sorted(names)]
 
 
 def record(name):
     validate_name(name)
     path = STATE / 'metadata' / name / 'session.json'
-    if not path.exists():
-        # Legacy sessions can be stopped and migrated using their old records.
-        path = session_directory(name) / 'session.json'
     if not path.exists():
         raise RuntimeError(f'Unknown session: {name}')
     if path.is_symlink() or not path.is_file():
@@ -205,10 +201,7 @@ def prepare_profile(name):
     if path.is_symlink() and os.readlink(path) == target:
         return
     if path.exists() or path.is_symlink():
-        backup = directory / 'auth.before-shared.json'
-        if backup.exists() or backup.is_symlink():
-            raise RuntimeError(f'Credential backup already exists: {backup}')
-        path.rename(backup)
+        raise RuntimeError(f'Unexpected credential file: {path}')
     path.symlink_to(target)
 
 
@@ -237,51 +230,6 @@ def container_options(s):
             '--mount', f'type=bind,source={directory},target=/session',
             '--mount', f'type=bind,source={metadata},target=/session/metadata,readonly',
             '--mount', f'type=bind,source={STATE / "auth"},target=/pack-auth']
-
-
-def migrate_auth(s, metadata_only=False):
-    info = container(s)
-    shared = has_shared_auth(info)
-    readonly = has_readonly_metadata(info, s['name'])
-    if shared and readonly:
-        print(f'{s["name"]} already uses shared authentication and read-only metadata.')
-        return
-    if info['State']['Running']:
-        raise RuntimeError(f'Stop the session first: ./pack stop {s["name"]}')
-    prepare_auth()
-    persist(s)
-    # Preserve the old writable container layer as well as all bind-mounted data.
-    backup = s['container'] + ('-pre-readonly-metadata' if metadata_only or shared else '-pre-shared-auth')
-    run('docker', 'rename', s['container'], backup)
-    try:
-        if not shared:
-            prepare_profile(s['name'])
-        run('docker', 'create', *container_options(s), info['Image'])
-    except Exception:
-        # Docker can leave a created container behind even after a failed command.
-        remaining = run('docker', 'inspect', s['container'], check=False)
-        if remaining.returncode == 0:
-            container(s)
-            run('docker', 'rm', s['container'])
-        run('docker', 'rename', backup, s['container'])
-        profile = STATE / 'sessions' / s['name'] / 'pi'
-        link = profile / 'auth.json'
-        if not shared and link.is_symlink() and os.readlink(link) == '/pack-auth/auth.json':
-            link.unlink()
-            saved = profile / 'auth.before-shared.json'
-            if saved.exists() or saved.is_symlink():
-                saved.rename(link)
-        raise
-    if s.get('window'):
-        close_window(s)
-    s['metadata_backup_container' if shared or metadata_only else 'auth_backup_container'] = backup
-    s['status'] = 'stopped'
-    persist(s)
-    legacy = session_directory(s['name']) / 'session.json'
-    if legacy.exists() or legacy.is_symlink():
-        legacy.unlink()
-    print(f'Migrated {s["name"]}. Start with ./pack start {s["name"]}')
-    print(f'Old stopped container retained: {backup}')
 
 
 def clone_source(source, destination):
@@ -324,16 +272,6 @@ def checkout_source(directory, name, ref):
     if upstream:
         run('git', '-C', directory, 'branch', '--set-upstream-to=' + upstream, 'pack/' + name)
     return revision
-
-
-def repair_git(s):
-    if container(s)['State']['Running']:
-        raise RuntimeError(f'Stop the session first: ./pack stop {s["name"]}')
-    source = STATE / 'sessions' / s['name'] / 'source'
-    # Git performs the conversion; never remove the extension from config by
-    # hand. Object files, working-tree changes and the index are left in place.
-    run('git', '-C', source, 'refs', 'migrate', '--ref-format=files')
-    print(f'Repaired Git reference storage for {s["name"]}; start it with ./pack start {s["name"]}')
 
 
 def validate_name(name):
@@ -642,26 +580,15 @@ Run ./pack COMMAND --help for command-specific options.''')
         'stop': 'Close the agent in Rex and stop its container; preserve all files',
         'remove': 'Remove the container and Rex window; archive session files',
         'exec': 'Run a command in the agent container from its source directory',
-        'migrate-auth': 'Recreate a stopped legacy container with shared authentication',
-        'migrate-metadata': 'Recreate a stopped container with read-only session metadata',
-        'repair-git': 'Convert a stopped agent checkout to compatible Git reference storage',
         'zed': 'Open an agent source directory in Zed on your laptop',
     }
     details = {
         'remove': 'Remove the agent container and close its Rex window or session. '
                   'Session files are moved to .pack/archive/NAME by default. '
-                  '--purge permanently deletes them. Shared credentials and migration '
-                  'backup containers are retained.',
+                  '--purge permanently deletes them. Shared credentials are retained.',
         'exec': 'Run a command in the running container, with /session/source as its '
                 'working directory. Separate the command with --, for example: '
                 './pack exec clever-otter -- make validate',
-        'migrate-auth': 'Stop the agent first. Recreate its container with the shared '
-                        'credential and read-only metadata mounts and original image, retaining the old stopped '
-                        'container as a backup. Does not upgrade the image.',
-        'migrate-metadata': 'Stop the agent first. Recreate its container with read-only '
-                            'session metadata and retain the original stopped container as a backup.',
-        'repair-git': 'Stop the agent first. Use the laptop Git to convert reference '
-                      'storage to files, preserving commits, staged changes and working files.',
     }
     for action, summary in summaries.items():
         sub = command(action, summary, details.get(action))
@@ -747,21 +674,15 @@ Run ./pack COMMAND --help for command-specific options.''')
             if args.action in ('start', 'open'):
                 info = container(s)
                 if not has_shared_auth(info):
-                    raise RuntimeError(f'Session needs shared auth: ./pack stop {s["name"]}, then ./pack migrate-auth {s["name"]}')
+                    raise RuntimeError(f'Session {s["name"]} is missing its shared authentication mount')
                 if not has_readonly_metadata(info, s['name']):
-                    raise RuntimeError(f'Session needs read-only metadata: ./pack stop {s["name"]}, then ./pack migrate-metadata {s["name"]}')
+                    raise RuntimeError(f'Session {s["name"]} is missing its read-only metadata mount')
                 ensure_source_config(s['name'])
                 if not info['State']['Running']:
                     run('docker', 'start', s['container'])
                 attach(s, settings)
                 s['status'] = 'running'
                 persist(s)
-            elif args.action == 'migrate-auth':
-                migrate_auth(s)
-            elif args.action == 'migrate-metadata':
-                migrate_auth(s, metadata_only=True)
-            elif args.action == 'repair-git':
-                repair_git(s)
             elif args.action == 'stop':
                 container(s)
                 release_rex(s, settings)

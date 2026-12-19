@@ -186,7 +186,7 @@ class PackTests(unittest.TestCase):
             self.assertEqual(create.call_args.args[0].stay, stay)
             self.assertEqual(create.call_args.args[0].client, 'my-mac' if '--client' in options else None)
 
-    def test_clone_and_repair_with_real_reftable_repository(self):
+    def test_clone_with_real_reftable_repository(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
             source = Path(directory) / 'sessions' / 'example' / 'source'
             source.mkdir(parents=True)
@@ -195,31 +195,11 @@ class PackTests(unittest.TestCase):
                         '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'initial')
             pack.run('git', '-C', source, 'branch', 'topic')
             revision = pack.run('git', '-C', source, 'rev-parse', 'HEAD').stdout
-            (source / 'staged.txt').write_text('staged version\n')
-            pack.run('git', '-C', source, 'add', 'staged.txt')
-            (source / 'staged.txt').write_text('unstaged version\n')
-            (source / 'untracked.txt').write_text('untracked\n')
-            status = pack.run('git', '-C', source, 'status', '--porcelain').stdout
-            refs = pack.run('git', '-C', source, 'show-ref').stdout
             clone = Path(directory) / 'clone'
             with patch.dict(os.environ, {'GIT_DEFAULT_REF_FORMAT': 'reftable'}):
                 pack.clone_source(source, clone)
             self.assertEqual(pack.run('git', '-C', clone, 'rev-parse', '--show-ref-format').stdout.strip(), 'files')
             self.assertEqual(pack.run('git', '-C', clone, 'rev-parse', 'HEAD').stdout, revision)
-            with patch.object(pack, 'container', return_value={'State': {'Running': False}}), patch('builtins.print'):
-                pack.repair_git({'name': 'example'})
-            self.assertEqual(pack.run('git', '-C', source, 'rev-parse', '--show-ref-format').stdout.strip(), 'files')
-            self.assertEqual(pack.run('git', '-C', source, 'show-ref').stdout, refs)
-            self.assertEqual(pack.run('git', '-C', source, 'status', '--porcelain').stdout, status)
-            self.assertEqual((source / 'staged.txt').read_text(), 'unstaged version\n')
-            self.assertEqual(pack.run('git', '-C', source, 'show', ':staged.txt').stdout, 'staged version\n')
-
-    def test_git_repair_refuses_running_session(self):
-        with patch.object(pack, 'container', return_value={'State': {'Running': True}}), \
-             patch.object(pack, 'run') as run:
-            with self.assertRaisesRegex(RuntimeError, 'Stop the session first'):
-                pack.repair_git({'name': 'example'})
-            run.assert_not_called()
 
     def test_last_agent_ends_rex_session_and_clears_target(self):
         session = {'name': 'example', 'rex_session': 'session-1', 'window': 'window-1',
@@ -273,16 +253,14 @@ class PackTests(unittest.TestCase):
             pack.prepare_auth()
             self.assertEqual(path.read_text(), '{"test": "credential-placeholder"}')
 
-    def test_session_profiles_share_auth_but_preserve_legacy_file(self):
+    def test_session_profiles_share_auth(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
             profile = Path(directory) / 'sessions' / 'example' / 'pi'
             profile.mkdir(parents=True)
-            (profile / 'auth.json').write_text('old-credential-placeholder')
             (profile / 'settings.json').write_text('{}')
             pack.prepare_profile('example')
             pack.prepare_profile('example')
             self.assertEqual(os.readlink(profile / 'auth.json'), '/pack-auth/auth.json')
-            self.assertEqual((profile / 'auth.before-shared.json').read_text(), 'old-credential-placeholder')
             self.assertEqual((profile / 'settings.json').read_text(), '{}')
 
     def test_login_runs_host_pi_with_shared_directory_and_propagates_failure(self):
@@ -378,36 +356,16 @@ class PackTests(unittest.TestCase):
             pack.persist(session)
             self.assertEqual(json.loads((metadata / 'session.json').read_text())['port'], 6091)
 
-    def test_legacy_record_must_match_session_identity(self):
+    def test_record_must_match_session_identity(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
-            legacy = Path(directory) / 'sessions' / 'example' / 'session.json'
-            pack.save(legacy, {'name': 'example', 'container': 'hound-pack-example'})
+            metadata = Path(directory) / 'metadata' / 'example' / 'session.json'
+            pack.save(metadata, {'name': 'example', 'container': 'hound-pack-example'})
             self.assertEqual(pack.record('example')['name'], 'example')
             for name, container in (('../outside', 'hound-pack-example'),
                                     ('example', 'hound-pack-other')):
-                pack.save(legacy, {'name': name, 'container': container})
+                pack.save(metadata, {'name': name, 'container': container})
                 with self.assertRaisesRegex(RuntimeError, 'identity'):
                     pack.record('example')
-
-    def test_metadata_migration_reuses_shared_authentication(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)), \
-             patch.object(pack, 'container') as container, patch.object(pack, 'run') as run, \
-             patch.object(pack, 'prepare_profile') as prepare_profile, patch('builtins.print'):
-            session = {'name': 'example', 'container': 'hound-pack-example', 'port': 6090}
-            legacy = Path(directory) / 'sessions' / 'example' / 'session.json'
-            pack.save(legacy, session)
-            container.return_value = {
-                'State': {'Running': False}, 'Image': 'sha256:original',
-                'Mounts': [{'Source': str((Path(directory) / 'auth').resolve()),
-                            'Destination': '/pack-auth', 'RW': True}],
-            }
-            pack.migrate_auth(pack.record('example'), metadata_only=True)
-            prepare_profile.assert_not_called()
-            self.assertFalse(legacy.exists())
-            self.assertEqual(pack.record('example')['metadata_backup_container'],
-                             'hound-pack-example-pre-readonly-metadata')
-            self.assertIn(f'type=bind,source={Path(directory) / "metadata" / "example"},target=/session/metadata,readonly',
-                          run.call_args_list[1].args)
 
     def test_session_directory_cannot_be_a_symlink(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
@@ -434,42 +392,6 @@ class PackTests(unittest.TestCase):
                     self.assertFalse(archived.exists())
                 else:
                     self.assertEqual(json.loads(archived.read_text()), session)
-
-    def test_migration_requires_stopped_container(self):
-        with patch.object(pack, 'container', return_value={'State': {'Running': True}}), \
-             patch.object(pack, 'run') as run:
-            with self.assertRaisesRegex(RuntimeError, 'Stop the session first'):
-                pack.migrate_auth({'name': 'example', 'container': 'example'})
-            run.assert_not_called()
-
-    def test_migration_keeps_original_container_and_image(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(pack, 'STATE', Path(directory)), \
-             patch.object(pack, 'container', return_value={'State': {'Running': False}, 'Image': 'sha256:original'}), \
-             patch.object(pack, 'run') as run, patch('builtins.print'):
-            session = {'name': 'example', 'container': 'example', 'port': 6090}
-            pack.migrate_auth(session)
-            self.assertEqual(run.call_args_list[0].args, ('docker', 'rename', 'example', 'example-pre-shared-auth'))
-            self.assertEqual(run.call_args_list[1].args[:2], ('docker', 'create'))
-            self.assertEqual(run.call_args_list[1].args[-1], 'sha256:original')
-            self.assertEqual(session['auth_backup_container'], 'example-pre-shared-auth')
-            self.assertEqual(session['status'], 'stopped')
-
-    def test_failed_migration_restores_old_container_name_and_credentials(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(pack, 'STATE', Path(directory)), \
-             patch.object(pack, 'container', return_value={'State': {'Running': False}, 'Image': 'sha256:original'}), \
-             patch.object(pack, 'run') as run:
-            profile = Path(directory) / 'sessions' / 'example' / 'pi'
-            profile.mkdir(parents=True)
-            (profile / 'auth.json').write_text('old-credential-placeholder')
-            missing = type('Result', (), {'returncode': 1})()
-            run.side_effect = [None, RuntimeError('create failed'), missing, None]
-            with self.assertRaisesRegex(RuntimeError, 'create failed'):
-                pack.migrate_auth({'name': 'example', 'container': 'example', 'port': 6090})
-            self.assertEqual(run.call_args.args, ('docker', 'rename', 'example-pre-shared-auth', 'example'))
-            self.assertFalse((profile / 'auth.json').is_symlink())
-            self.assertEqual((profile / 'auth.json').read_text(), 'old-credential-placeholder')
 
     def test_generated_names_exclude_active_and_archived_names(self):
         with tempfile.TemporaryDirectory() as directory, \

@@ -171,39 +171,6 @@ All agents share the same Codex allowance and GitHub login. Logging out from one
 - **Image tools are outdated.** Run `./pack image build` again and create a new agent. Existing containers retain the image they were created with.
 - **Agent creation failed partway through.** Use `./pack list` and inspect the retained files in `.pack/sessions/NAME/`. Try `./pack open NAME` if its container exists, or remove the partial agent before creating another one.
 
-<details>
-<summary>Upgrading older agents</summary>
-
-If an existing agent needs the read-only metadata mount, run the following commands. The migration retains its files and original image, and keeps the old stopped container as `hound-pack-NAME-pre-readonly-metadata`.
-
-```sh
-./pack stop NAME
-./pack migrate-metadata NAME
-./pack start NAME
-```
-
-If an older agent needs shared authentication, migrate it while stopped.
-
-```sh
-./pack stop NAME
-./pack migrate-auth NAME
-./pack start NAME
-```
-
-Migration preserves the session files and uses the original image. It saves the old container as `hound-pack-NAME-pre-shared-auth` so manually installed tools and other changes to its writable layer can be recovered. Old per-agent credentials are saved in `pi/auth.before-shared.json`.
-
-If Git reports an unsupported `refstorage` extension in an older checkout, stop the agent and convert its Git reference format with the host Git.
-
-```sh
-./pack stop NAME
-./pack repair-git NAME
-./pack start NAME
-```
-
-Keep other Git processes out of the checkout during repair. The conversion preserves commits, branches, staged changes and working-tree changes.
-
-</details>
-
 ## Developing Pack
 
 The [Dockerfile](Dockerfile) defines the container toolchain, including Go, Node, Pi, GitHub CLI and [gh-stack](https://github.com/github/gh-stack). Use `gs --help` or `gh stack --help` inside an agent to get started with stacked pull requests.
