@@ -154,10 +154,13 @@ Pack stores its local files in `.pack/` beside the `pack` CLI.
 | `.pack/sessions/NAME/source/` | The agent's Git checkout. |
 | `.pack/sessions/NAME/runtime/` | Hound configuration and runtime data, including relative index paths. |
 | `.pack/sessions/NAME/pi/` | The agent's Pi settings and conversations. |
+| `.pack/metadata/NAME/session.json` | Host-managed session metadata, mounted read-only at `/session/metadata/session.json`. |
 | `.pack/archive/` | Files from removed agents. |
 | `.pack/auth/` | Shared Codex and GitHub credentials. |
 
 The agent's `source/config.json` is a symlink to its runtime configuration, so you can edit it from your machine or the container. Inside the container, the session directory is mounted at `/session`. Arbitrary host paths are not mounted.
+
+Agents can read their host web port with `jq .port /session/metadata/session.json`. Pack updates this metadata on the host.
 
 All agents share the same Codex allowance and GitHub login. Logging out from one agent logs out all of them. Pack stores GitHub credentials in private local files so containers can access them. Keep sensitive configuration in the Git-ignored `config.json`, `.env` files or `.pack/` directory.
 
@@ -170,6 +173,14 @@ All agents share the same Codex allowance and GitHub login. Logging out from one
 
 <details>
 <summary>Upgrading older agents</summary>
+
+If an existing agent needs the read-only metadata mount, run the following commands. The migration retains its files and original image, and keeps the old stopped container as `hound-pack-NAME-pre-readonly-metadata`.
+
+```sh
+./pack stop NAME
+./pack migrate-metadata NAME
+./pack start NAME
+```
 
 If an older agent needs shared authentication, migrate it while stopped.
 

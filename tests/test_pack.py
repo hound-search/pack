@@ -348,13 +348,92 @@ class PackTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_container_mounts_shared_directory_read_write(self):
-        options = pack.container_options({'name': 'example', 'container': 'example', 'port': 6090})
-        self.assertIn(f'type=bind,source={pack.STATE / "auth"},target=/pack-auth', options)
-        info = {'Mounts': [{'Source': str((pack.STATE / 'auth').resolve()),
-                            'Destination': '/pack-auth', 'RW': True}]}
-        self.assertTrue(pack.has_shared_auth(info))
-        info['Mounts'][0]['RW'] = False
-        self.assertFalse(pack.has_shared_auth(info))
+        with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
+            (Path(directory) / 'sessions' / 'example').mkdir(parents=True)
+            options = pack.container_options({'name': 'example', 'container': 'example', 'port': 6090})
+            self.assertIn(f'type=bind,source={pack.STATE / "auth"},target=/pack-auth', options)
+            info = {'Mounts': [{'Source': str((pack.STATE / 'auth').resolve()),
+                                'Destination': '/pack-auth', 'RW': True}]}
+            self.assertTrue(pack.has_shared_auth(info))
+            info['Mounts'][0]['RW'] = False
+            self.assertFalse(pack.has_shared_auth(info))
+
+    def test_metadata_is_host_managed_and_mounted_read_only(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
+            session = {'name': 'example', 'container': 'hound-pack-example', 'port': 6090}
+            pack.persist(session)
+            metadata = Path(directory) / 'metadata' / 'example'
+            legacy = Path(directory) / 'sessions' / 'example' / 'session.json'
+            pack.save(legacy, {'name': '../outside', 'port': 1})
+            self.assertEqual(pack.record('example'), session)
+            self.assertEqual(pack.records(), [session])
+            options = pack.container_options(session)
+            self.assertIn(f'type=bind,source={metadata},target=/session/metadata,readonly', options)
+            info = {'Mounts': [{'Source': str(metadata.resolve()),
+                                'Destination': '/session/metadata', 'RW': False}]}
+            self.assertTrue(pack.has_readonly_metadata(info, 'example'))
+            info['Mounts'][0]['RW'] = True
+            self.assertFalse(pack.has_readonly_metadata(info, 'example'))
+            session['port'] = 6091
+            pack.persist(session)
+            self.assertEqual(json.loads((metadata / 'session.json').read_text())['port'], 6091)
+
+    def test_legacy_record_must_match_session_identity(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
+            legacy = Path(directory) / 'sessions' / 'example' / 'session.json'
+            pack.save(legacy, {'name': 'example', 'container': 'hound-pack-example'})
+            self.assertEqual(pack.record('example')['name'], 'example')
+            for name, container in (('../outside', 'hound-pack-example'),
+                                    ('example', 'hound-pack-other')):
+                pack.save(legacy, {'name': name, 'container': container})
+                with self.assertRaisesRegex(RuntimeError, 'identity'):
+                    pack.record('example')
+
+    def test_metadata_migration_reuses_shared_authentication(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)), \
+             patch.object(pack, 'container') as container, patch.object(pack, 'run') as run, \
+             patch.object(pack, 'prepare_profile') as prepare_profile, patch('builtins.print'):
+            session = {'name': 'example', 'container': 'hound-pack-example', 'port': 6090}
+            legacy = Path(directory) / 'sessions' / 'example' / 'session.json'
+            pack.save(legacy, session)
+            container.return_value = {
+                'State': {'Running': False}, 'Image': 'sha256:original',
+                'Mounts': [{'Source': str((Path(directory) / 'auth').resolve()),
+                            'Destination': '/pack-auth', 'RW': True}],
+            }
+            pack.migrate_auth(pack.record('example'), metadata_only=True)
+            prepare_profile.assert_not_called()
+            self.assertFalse(legacy.exists())
+            self.assertEqual(pack.record('example')['metadata_backup_container'],
+                             'hound-pack-example-pre-readonly-metadata')
+            self.assertIn(f'type=bind,source={Path(directory) / "metadata" / "example"},target=/session/metadata,readonly',
+                          run.call_args_list[1].args)
+
+    def test_session_directory_cannot_be_a_symlink(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
+            sessions = Path(directory) / 'sessions'
+            sessions.mkdir()
+            (sessions / 'example').symlink_to(Path(directory), target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, 'Invalid session directory'):
+                pack.session_directory('example')
+
+    def test_remove_archives_or_purges_host_metadata(self):
+        for purge in (False, True):
+            with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)), \
+                 patch.object(pack.sys, 'argv', ['pack', 'remove', 'example'] + (['--purge'] if purge else [])), \
+                 patch.object(pack, 'container'), patch.object(pack, 'run') as run, \
+                 patch.object(pack, 'release_rex'), patch('builtins.print'):
+                session = {'name': 'example', 'container': 'hound-pack-example', 'port': 6090}
+                (Path(directory) / 'sessions' / 'example').mkdir(parents=True)
+                pack.persist(session)
+                run.return_value.returncode = 0
+                self.assertEqual(pack.main(), 0)
+                self.assertEqual(pack.records(), [])
+                archived = Path(directory) / 'archive' / 'example' / 'session.json'
+                if purge:
+                    self.assertFalse(archived.exists())
+                else:
+                    self.assertEqual(json.loads(archived.read_text()), session)
 
     def test_migration_requires_stopped_container(self):
         with patch.object(pack, 'container', return_value={'State': {'Running': True}}), \

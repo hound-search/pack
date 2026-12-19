@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / '.pack'
@@ -58,19 +59,50 @@ def locked():
 
 
 def records():
-    return [json.loads(p.read_text()) for p in sorted((STATE / 'sessions').glob('*/session.json'))]
+    names = {p.parent.name for p in (STATE / 'metadata').glob('*/session.json')}
+    names.update(p.parent.name for p in (STATE / 'sessions').glob('*/session.json'))
+    return [record(name) for name in sorted(names)]
 
 
 def record(name):
     validate_name(name)
-    path = STATE / 'sessions' / name / 'session.json'
+    path = STATE / 'metadata' / name / 'session.json'
+    if not path.exists():
+        # Legacy sessions can be stopped and migrated using their old records.
+        path = session_directory(name) / 'session.json'
     if not path.exists():
         raise RuntimeError(f'Unknown session: {name}')
-    return json.loads(path.read_text())
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f'Invalid session record: {path}')
+    s = json.loads(path.read_text())
+    if s.get('name') != name or s.get('container') != 'hound-pack-' + name:
+        raise RuntimeError(f'Session identity does not match: {name}')
+    return s
+
+
+def session_directory(name):
+    validate_name(name)
+    directory = STATE / 'sessions' / name
+    if directory.resolve() != (STATE / 'sessions').resolve() / name:
+        raise RuntimeError(f'Invalid session directory: {directory}')
+    return directory
+
+
+def purge_session(directory):
+    # Docker Desktop can briefly retain the nested mount after container removal.
+    for attempt in range(5):
+        try:
+            shutil.rmtree(directory)
+            return
+        except PermissionError as error:
+            if attempt == 4 or Path(error.filename or '') != directory / 'metadata':
+                raise
+            time.sleep(0.1)
 
 
 def persist(s):
-    save(STATE / 'sessions' / s['name'] / 'session.json', s)
+    validate_name(s['name'])
+    save(STATE / 'metadata' / s['name'] / 'session.json', s)
 
 
 def configured_path(value):
@@ -186,28 +218,44 @@ def has_shared_auth(info):
                and mount.get('RW') is True for mount in info.get('Mounts', []))
 
 
+def has_readonly_metadata(info, name):
+    return any(mount.get('Destination') == '/session/metadata'
+               and mount.get('Source') == str((STATE / 'metadata' / name).resolve())
+               and mount.get('RW') is False for mount in info.get('Mounts', []))
+
+
 def container_options(s):
-    directory = STATE / 'sessions' / s['name']
+    directory = session_directory(s['name'])
+    metadata = STATE / 'metadata' / s['name']
+    mountpoint = directory / 'metadata'
+    if mountpoint.is_symlink() or (mountpoint.exists() and not mountpoint.is_dir()):
+        raise RuntimeError(f'Invalid metadata mount point: {mountpoint}')
+    mountpoint.mkdir(mode=0o700, exist_ok=True)
     return ['--name', s['container'], '--label', f'{LABEL}={ROOT}',
             '--label', f'{LABEL}.session={s["name"]}',
             '-p', f'127.0.0.1:{s["port"]}:6080',
             '--mount', f'type=bind,source={directory},target=/session',
+            '--mount', f'type=bind,source={metadata},target=/session/metadata,readonly',
             '--mount', f'type=bind,source={STATE / "auth"},target=/pack-auth']
 
 
-def migrate_auth(s):
+def migrate_auth(s, metadata_only=False):
     info = container(s)
-    if has_shared_auth(info):
-        print(f'{s["name"]} already uses shared authentication.')
+    shared = has_shared_auth(info)
+    readonly = has_readonly_metadata(info, s['name'])
+    if shared and readonly:
+        print(f'{s["name"]} already uses shared authentication and read-only metadata.')
         return
     if info['State']['Running']:
         raise RuntimeError(f'Stop the session first: ./pack stop {s["name"]}')
     prepare_auth()
+    persist(s)
     # Preserve the old writable container layer as well as all bind-mounted data.
-    backup = s['container'] + '-pre-shared-auth'
+    backup = s['container'] + ('-pre-readonly-metadata' if metadata_only or shared else '-pre-shared-auth')
     run('docker', 'rename', s['container'], backup)
     try:
-        prepare_profile(s['name'])
+        if not shared:
+            prepare_profile(s['name'])
         run('docker', 'create', *container_options(s), info['Image'])
     except Exception:
         # Docker can leave a created container behind even after a failed command.
@@ -218,7 +266,7 @@ def migrate_auth(s):
         run('docker', 'rename', backup, s['container'])
         profile = STATE / 'sessions' / s['name'] / 'pi'
         link = profile / 'auth.json'
-        if link.is_symlink() and os.readlink(link) == '/pack-auth/auth.json':
+        if not shared and link.is_symlink() and os.readlink(link) == '/pack-auth/auth.json':
             link.unlink()
             saved = profile / 'auth.before-shared.json'
             if saved.exists() or saved.is_symlink():
@@ -226,9 +274,12 @@ def migrate_auth(s):
         raise
     if s.get('window'):
         close_window(s)
-    s['auth_backup_container'] = backup
+    s['metadata_backup_container' if shared or metadata_only else 'auth_backup_container'] = backup
     s['status'] = 'stopped'
     persist(s)
+    legacy = session_directory(s['name']) / 'session.json'
+    if legacy.exists() or legacy.is_symlink():
+        legacy.unlink()
     print(f'Migrated {s["name"]}. Start with ./pack start {s["name"]}')
     print(f'Old stopped container retained: {backup}')
 
@@ -298,7 +349,7 @@ def generate_name():
     Called under the pack lock before any session is created.
     """
     reserved = set()
-    for category in ('sessions', 'archive'):
+    for category in ('sessions', 'metadata', 'archive'):
         directory = STATE / category
         if directory.exists():
             reserved.update(path.name for path in directory.iterdir())
@@ -491,8 +542,8 @@ def select_rex(s, client=None):
 
 def create(args, settings):
     validate_name(args.name)
-    directory = STATE / 'sessions' / args.name
-    if directory.exists():
+    directory = session_directory(args.name)
+    if directory.exists() or (STATE / 'metadata' / args.name).exists():
         raise RuntimeError(f'Session directory already exists: {directory}')
     source = settings['source']
     config = (Path(args.config).expanduser().resolve() if args.config
@@ -592,6 +643,7 @@ Run ./pack COMMAND --help for command-specific options.''')
         'remove': 'Remove the container and Rex window; archive session files',
         'exec': 'Run a command in the agent container from its source directory',
         'migrate-auth': 'Recreate a stopped legacy container with shared authentication',
+        'migrate-metadata': 'Recreate a stopped container with read-only session metadata',
         'repair-git': 'Convert a stopped agent checkout to compatible Git reference storage',
         'zed': 'Open an agent source directory in Zed on your laptop',
     }
@@ -604,8 +656,10 @@ Run ./pack COMMAND --help for command-specific options.''')
                 'working directory. Separate the command with --, for example: '
                 './pack exec clever-otter -- make validate',
         'migrate-auth': 'Stop the agent first. Recreate its container with the shared '
-                        'credential mount and original image, retaining the old stopped '
+                        'credential and read-only metadata mounts and original image, retaining the old stopped '
                         'container as a backup. Does not upgrade the image.',
+        'migrate-metadata': 'Stop the agent first. Recreate its container with read-only '
+                            'session metadata and retain the original stopped container as a backup.',
         'repair-git': 'Stop the agent first. Use the laptop Git to convert reference '
                       'storage to files, preserving commits, staged changes and working files.',
     }
@@ -691,10 +745,12 @@ Run ./pack COMMAND --help for command-specific options.''')
         else:
             s = record(args.name)
             if args.action in ('start', 'open'):
-                ensure_source_config(s['name'])
                 info = container(s)
                 if not has_shared_auth(info):
                     raise RuntimeError(f'Session needs shared auth: ./pack stop {s["name"]}, then ./pack migrate-auth {s["name"]}')
+                if not has_readonly_metadata(info, s['name']):
+                    raise RuntimeError(f'Session needs read-only metadata: ./pack stop {s["name"]}, then ./pack migrate-metadata {s["name"]}')
+                ensure_source_config(s['name'])
                 if not info['State']['Running']:
                     run('docker', 'start', s['container'])
                 attach(s, settings)
@@ -702,6 +758,8 @@ Run ./pack COMMAND --help for command-specific options.''')
                 persist(s)
             elif args.action == 'migrate-auth':
                 migrate_auth(s)
+            elif args.action == 'migrate-metadata':
+                migrate_auth(s, metadata_only=True)
             elif args.action == 'repair-git':
                 repair_git(s)
             elif args.action == 'stop':
@@ -723,15 +781,21 @@ Run ./pack COMMAND --help for command-specific options.''')
                 release_rex(s, settings)
                 if existing.returncode == 0:
                     run('docker', 'rm', '-f', s['container'])
-                directory = STATE / 'sessions' / s['name']
+                directory = session_directory(s['name'])
+                metadata = STATE / 'metadata' / s['name']
                 if args.purge:
-                    shutil.rmtree(directory)
+                    purge_session(directory)
+                    if metadata.exists():
+                        shutil.rmtree(metadata)
                 else:
                     archive = STATE / 'archive' / s['name']
                     archive.parent.mkdir(exist_ok=True)
                     if archive.exists():
                         raise RuntimeError(f'Archive exists: {archive}; session files retained')
                     directory.rename(archive)
+                    if metadata.exists():
+                        (metadata / 'session.json').replace(archive / 'session.json')
+                        metadata.rmdir()
                     print(f'Source, credentials and conversations retained at {archive}')
     return 0
 
