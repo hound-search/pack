@@ -72,13 +72,18 @@ class PackTests(unittest.TestCase):
         self.assertTrue(session['splits_balanced'])
 
     def test_switch_rex_uses_only_connected_app_and_explicit_session(self):
-        result = type('Result', (), {'stdout': 'client-1\n'})()
+        listing = {'clients': [
+            {'client_id': 'client-1', 'info': {'kind': 'app'}, 'connection_state': 'connected'},
+            {'client_id': 'unnamed-connection', 'connection_state': 'connected'},
+            {'client_id': 'cli-connection', 'info': {'kind': 'cli'}, 'connection_state': 'connected'},
+            {'client_id': 'lost-app', 'info': {'kind': 'app'}, 'connection_state': 'lost'},
+        ]}
         with patch.dict(os.environ, {}, clear=True), \
-             patch.object(pack, 'run', return_value=result) as run, \
-             patch.object(pack, 'data', return_value={'actions': [{'name': 'session.select'}]}):
+             patch.object(pack, 'run') as run, \
+             patch.object(pack, 'data', side_effect=[listing, {'actions': [{'name': 'session.select'}]}]) as data:
             pack.select_rex({'rex_session': 'session-1'})
-        self.assertEqual(run.call_args_list[0].args, ('rex', 'client', 'ls', '-q', '--short=false'))
-        self.assertEqual(run.call_args_list[1].args, ('rex', '-C', 'client-1', 'do', 'session.select', 'session_id=session-1'))
+        self.assertEqual(data.call_args_list[0].args, ('rex', 'client', 'ls', '--json'))
+        run.assert_called_once_with('rex', '-C', 'client-1', 'do', 'session.select', 'session_id=session-1')
 
     def test_switch_rex_respects_explicit_client_and_environment(self):
         for supplied, expected in (('chosen-client', 'chosen-client'), (None, 'environment-client')):
@@ -89,13 +94,16 @@ class PackTests(unittest.TestCase):
             run.assert_called_once_with('rex', '-C', expected, 'do', 'session.select', 'session_id=session-1')
 
     def test_ambiguous_rex_clients_do_not_switch_or_fail_creation(self):
-        result = type('Result', (), {'stdout': 'client-1\nclient-2\n'})()
+        listing = {'clients': [
+            {'client_id': 'client-1', 'info': {'kind': 'app'}, 'connection_state': 'connected'},
+            {'client_id': 'client-2', 'info': {'kind': 'app'}, 'connection_state': 'connected'},
+        ]}
         with patch.dict(os.environ, {}, clear=True), \
-             patch.object(pack, 'run', return_value=result) as run, \
-             patch.object(pack, 'data') as data, patch('builtins.print') as output:
+             patch.object(pack, 'run') as run, \
+             patch.object(pack, 'data', return_value=listing) as data, patch('builtins.print') as output:
             pack.select_rex({'rex_session': 'session-1'})
-        self.assertEqual(run.call_count, 1)
-        data.assert_not_called()
+        run.assert_not_called()
+        data.assert_called_once_with('rex', 'client', 'ls', '--json')
         self.assertIn('Multiple Rex apps', str(output.call_args))
 
     def test_rex_remote_control_failure_is_reported_without_raising(self):

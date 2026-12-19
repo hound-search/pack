@@ -22,6 +22,8 @@ your current session selected: `./pack new --stay`. If multiple Rex apps are
 connected, use `--client CLIENT` (find IDs with `rex client ls`) or set
 `REX_CLIENT`. Switching requires Remote Control to be enabled in the Rex app;
 if switching fails, the new agent remains available and the command explains why.
+Automatic selection counts only connected app clients; CLI, unnamed background
+connections and disconnected apps are ignored.
 After creating the two blocks, Pack runs a Rex server command to balance them
 to equal widths. The command targets the new session and block IDs explicitly,
 so balancing also works with `--stay` and does not affect your current window.
@@ -170,11 +172,15 @@ Rebuilding the image affects new containers; existing containers retain their ol
 image until removed and recreated. Image verification builds a fresh clone and
 runs `make validate`; it requires network access for dependencies.
 
-Toolchain: Go 1.27.1, Node 26, Pi 1.10.0, GitHub CLI 2.108.0, gh-stack 0.3.0, C/C++ tools, Make, Git and additional
+Toolchain: Go 1.27.1, Node 26, Pi 1.10.0, GitHub CLI 2.108.0, gh-stack 0.3.0,
+fd, ripgrep (`rg`), C/C++ tools, Make, Git and additional
 VCS clients. The image build matches the development user's UID/GID to your host
 account so it can access private bind-mounted files. Build it using this CLI on
 the machine where it will run. Node and Debian base tags receive upstream updates; this is a local
 development image, not a fully digest-pinned reproducible release.
+
+The image provides `fd` using Debian's `fd-find` package and an `fd` symlink, plus
+`rg` from the `ripgrep` package, so Pi can use both tools without installing them.
 
 Run orchestration tests with `python3 -m unittest discover -s tests -v`.
 

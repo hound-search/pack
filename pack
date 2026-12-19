@@ -427,8 +427,10 @@ def select_rex(s, client=None):
     try:
         client = client or os.environ.get('REX_CLIENT')
         if not client:
-            clients = run('rex', 'client', 'ls', '-q', '--short=false').stdout.splitlines()
-            clients = [value.strip() for value in clients if value.strip()]
+            listing = data('rex', 'client', 'ls', '--json')
+            clients = [entry['client_id'] for entry in listing['clients']
+                       if entry.get('info', {}).get('kind') == 'app'
+                       and entry.get('connection_state', 'connected') == 'connected']
             if not clients:
                 raise RuntimeError('No Rex app is connected; open the Rex app to view the agent.')
             if len(clients) != 1:
@@ -614,7 +616,7 @@ Run ./pack COMMAND --help for command-specific options.''')
                        '-t', settings['image'], ROOT, capture=False).returncode
         # A fresh clone in a temporary container filesystem verifies the entire toolchain.
         return run('docker', 'run', '--rm', settings['image'], 'bash', '-lc',
-                   'gh --version && gh stack --help > /dev/null && cd /tmp && git clone -- "$1" hound && cd hound && make && make validate',
+                   'gh --version && gh stack --help > /dev/null && fd --version && rg --version && cd /tmp && git clone -- "$1" hound && cd hound && make && make validate',
                    'pack-image-verify', settings['source'],
                    capture=False).returncode
     if args.action == 'exec':
