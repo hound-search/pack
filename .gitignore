@@ -1,4 +1,4 @@
-.factory/
+.pack/
 __pycache__/
 *.pyc
 /config.json

@@ -1,0 +1,6 @@
+{
+  "source": "https://github.com/hound-search/hound.git",
+  "config": "default.config.json",
+  "image": "hound-pack:dev",
+  "first_port": 6090
+}

@@ -1,0 +1,20 @@
+{
+  "mcp": true,
+  "repos": {
+    "Hammerspoon": {
+      "url": "https://github.com/Hammerspoon/hammerspoon.git"
+    },
+    "Hound": {
+      "url": "https://www.github.com/hound-search/hound.git",
+      "vcs-config": {
+        "ref": "main"
+      }
+    },
+    "Phan": {
+      "url": "https://github.com/phan/phan.git"
+    },
+    "Tinycast": {
+      "url": "https://github.com/abue-ammar/tinycast.git"
+    }
+  }
+}

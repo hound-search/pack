@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Hound development sessions. Python 3.10+, no third-party packages."""
+"""Hound Pack: local development sessions. Python 3.10+, no third-party packages."""
 import argparse
 import contextlib
 import errno
@@ -15,8 +15,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
-STATE = ROOT / '.factory'
-LABEL = 'dev.hound.factory'
+STATE = ROOT / '.pack'
+LABEL = 'dev.hound.pack'
 ADJECTIVES = tuple('''amber bold bright brisk calm clever coral cosmic crisp curious
     daring eager emerald gentle golden happy hazy jolly kind lively lucky lunar
     mellow merry misty nimble patient quiet rapid silver steady sunny swift vivid
@@ -73,6 +73,12 @@ def persist(s):
     save(STATE / 'sessions' / s['name'] / 'session.json', s)
 
 
+def configured_path(value):
+    """Resolve configured paths relative to pack.json, independent of caller cwd."""
+    path = Path(value).expanduser()
+    return (path if path.is_absolute() else ROOT / path).resolve()
+
+
 def prepare_auth():
     """Create the shared store without reading or overwriting credentials."""
     directory = STATE / 'auth'
@@ -94,7 +100,7 @@ def prepare_auth():
 def login():
     for executable in ('pi', 'gh'):
         if not shutil.which(executable):
-            raise RuntimeError(f'Install {executable} on the laptop before running ./factory login')
+            raise RuntimeError(f'Install {executable} on the laptop before running ./pack login')
     with locked():
         directory = prepare_auth()
         environment = os.environ.copy()
@@ -104,7 +110,7 @@ def login():
                      capture=False, check=False)
         if result.returncode:
             return result.returncode
-        print('Codex login saved for all factory agents.', flush=True)
+        print('Codex login saved for all pack agents.', flush=True)
         github = directory / 'gh'
         github.mkdir(mode=0o700, exist_ok=True)
         github.chmod(0o700)
@@ -126,7 +132,7 @@ def login():
                 if path.is_file():
                     path.chmod(0o600)
         if result.returncode == 0:
-            print('GitHub login saved for all factory agents.')
+            print('GitHub login saved for all pack agents.')
         else:
             print('GitHub login did not complete; the Codex login is retained.', file=sys.stderr)
         return result.returncode
@@ -136,7 +142,7 @@ def prepare_profile(name):
     directory = STATE / 'sessions' / name / 'pi'
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / 'auth.json'
-    target = '/factory-auth/auth.json'
+    target = '/pack-auth/auth.json'
     if path.is_symlink() and os.readlink(path) == target:
         return
     if path.exists() or path.is_symlink():
@@ -148,7 +154,7 @@ def prepare_profile(name):
 
 
 def has_shared_auth(info):
-    return any(mount.get('Destination') == '/factory-auth'
+    return any(mount.get('Destination') == '/pack-auth'
                and mount.get('Source') == str((STATE / 'auth').resolve())
                and mount.get('RW') is True for mount in info.get('Mounts', []))
 
@@ -159,7 +165,7 @@ def container_options(s):
             '--label', f'{LABEL}.session={s["name"]}',
             '-p', f'127.0.0.1:{s["port"]}:6080',
             '--mount', f'type=bind,source={directory},target=/session',
-            '--mount', f'type=bind,source={STATE / "auth"},target=/factory-auth']
+            '--mount', f'type=bind,source={STATE / "auth"},target=/pack-auth']
 
 
 def migrate_auth(s):
@@ -168,7 +174,7 @@ def migrate_auth(s):
         print(f'{s["name"]} already uses shared authentication.')
         return
     if info['State']['Running']:
-        raise RuntimeError(f'Stop the session first: ./factory stop {s["name"]}')
+        raise RuntimeError(f'Stop the session first: ./pack stop {s["name"]}')
     prepare_auth()
     # Preserve the old writable container layer as well as all bind-mounted data.
     backup = s['container'] + '-pre-shared-auth'
@@ -185,7 +191,7 @@ def migrate_auth(s):
         run('docker', 'rename', backup, s['container'])
         profile = STATE / 'sessions' / s['name'] / 'pi'
         link = profile / 'auth.json'
-        if link.is_symlink() and os.readlink(link) == '/factory-auth/auth.json':
+        if link.is_symlink() and os.readlink(link) == '/pack-auth/auth.json':
             link.unlink()
             saved = profile / 'auth.before-shared.json'
             if saved.exists() or saved.is_symlink():
@@ -196,24 +202,42 @@ def migrate_auth(s):
     s['auth_backup_container'] = backup
     s['status'] = 'stopped'
     persist(s)
-    print(f'Migrated {s["name"]}. Start with ./factory start {s["name"]}')
+    print(f'Migrated {s["name"]}. Start with ./pack start {s["name"]}')
     print(f'Old stopped container retained: {backup}')
 
 
 def clone_source(source, destination):
     # Host init.defaultRefFormat may select reftable, which Bookworm Git cannot
     # read. The explicit format also overrides GIT_DEFAULT_REF_FORMAT.
-    run('git', 'clone', '--ref-format=files', '--no-hardlinks', source, destination)
+    run('git', 'clone', '--ref-format=files', '--no-local', '--', source, destination)
+
+
+def checkout_source(directory, name, ref):
+    """Resolve a remote branch, tag or commit in the fresh clone."""
+    revision = None
+    for candidate in (f'refs/remotes/origin/{ref}', f'refs/tags/{ref}', ref):
+        result = run('git', '-C', directory, 'rev-parse', '--verify', '--end-of-options',
+                     candidate + '^{commit}', check=False)
+        if result.returncode == 0:
+            revision = result.stdout.strip()
+            break
+    if revision is None:
+        # A requested commit or ref may not have been included by normal clone.
+        run('git', '-C', directory, 'fetch', '--', 'origin', ref)
+        revision = run('git', '-C', directory, 'rev-parse', '--verify',
+                       'FETCH_HEAD^{commit}').stdout.strip()
+    run('git', '-C', directory, 'checkout', '-b', 'pack/' + name, revision)
+    return revision
 
 
 def repair_git(s):
     if container(s)['State']['Running']:
-        raise RuntimeError(f'Stop the session first: ./factory stop {s["name"]}')
+        raise RuntimeError(f'Stop the session first: ./pack stop {s["name"]}')
     source = STATE / 'sessions' / s['name'] / 'source'
     # Git performs the conversion; never remove the extension from config by
     # hand. Object files, working-tree changes and the index are left in place.
     run('git', '-C', source, 'refs', 'migrate', '--ref-format=files')
-    print(f'Repaired Git reference storage for {s["name"]}; start it with ./factory start {s["name"]}')
+    print(f'Repaired Git reference storage for {s["name"]}; start it with ./pack start {s["name"]}')
 
 
 def validate_name(name):
@@ -226,7 +250,7 @@ def generate_name():
 
     Inspired by buildname's word-pair strategy, using fresh randomness rather
     than a version hash so sessions from the same commit have distinct names.
-    Called under the factory lock before any session is created.
+    Called under the pack lock before any session is created.
     """
     reserved = set()
     for category in ('sessions', 'archive'):
@@ -260,7 +284,7 @@ def container(s):
         raise RuntimeError(f'Cannot inspect container {s["container"]}: {result.stderr.strip()}')
     info = json.loads(result.stdout)[0]
     if info['Config'].get('Labels', {}).get(LABEL) != str(ROOT):
-        raise RuntimeError('Container ownership label does not match this factory')
+        raise RuntimeError('Container ownership label does not match this pack')
     return info
 
 
@@ -280,7 +304,7 @@ def rex_windows(target):
 def forget_rex(s, settings, target):
     if settings.get('rex_session') == target:
         settings['rex_session'] = None
-        save(ROOT / 'factory.json', settings)
+        save(ROOT / 'pack.json', settings)
     if s.get('rex_session') == target:
         for key in ('rex_session', 'window', 'pi_block', 'shell_block'):
             s.pop(key, None)
@@ -312,7 +336,7 @@ def release_rex(s, settings):
         run('rex', 'kill', target)
         if settings.get('rex_session') == target:
             settings['rex_session'] = None
-            save(ROOT / 'factory.json', settings)
+            save(ROOT / 'pack.json', settings)
         for key in ('rex_session', 'window', 'pi_block', 'shell_block'):
             s.pop(key, None)
         persist(s)
@@ -322,6 +346,17 @@ def release_rex(s, settings):
         s.pop('rex_session', None)
         s.pop('rex_label', None)
         persist(s)
+
+
+def balance_rex(s):
+    # Resize the specific divider on the server instead of balancing whichever
+    # window is visible in an app. This also works with new --stay.
+    arguments = json.dumps({'direction': 'horizontal',
+                            'before_block_id': s['pi_block'],
+                            'after_block_id': s['shell_block'], 'ratio': 0.5})
+    data('rex', 'api', 'call', '-s', s['rex_session'], 'session.resize_pane', arguments)
+    s['splits_balanced'] = True
+    persist(s)
 
 
 def attach(s, settings):
@@ -353,6 +388,8 @@ def attach(s, settings):
     if s.get('window') and s.get('rex_session') == target:
         if any(w.get('window_id', w.get('id')) == s['window'] for w in windows):
             if s.get('shell_block'):
+                if not s.get('splits_balanced'):
+                    balance_rex(s)
                 print(f'Window already open: {s["window"]}')
                 return
             reuse = True
@@ -376,11 +413,33 @@ def attach(s, settings):
         s['rex_label'] = label
     persist(s)  # Keep IDs even if the split fails.
     split = data('rex', 'split', '-s', s['rex_session'], '-b', s['pi_block'],
-                 '--split=right', '--ratio', '45', '--label', 'Shell',
+                 '--split=right', '--ratio', '50', '--label', 'Shell',
                  '--focus=false', '--shell=none', '--json', '--',
                  'docker', 'exec', '-it', '-w', '/session/source', s['container'], 'bash', '-l')
     s['shell_block'] = split['block_ids'][0]
+    s.pop('splits_balanced', None)
     persist(s)
+    balance_rex(s)
+
+
+def select_rex(s, client=None):
+    """Switch a Rex app without treating a UI failure as an agent startup failure."""
+    try:
+        client = client or os.environ.get('REX_CLIENT')
+        if not client:
+            clients = run('rex', 'client', 'ls', '-q', '--short=false').stdout.splitlines()
+            clients = [value.strip() for value in clients if value.strip()]
+            if not clients:
+                raise RuntimeError('No Rex app is connected; open the Rex app to view the agent.')
+            if len(clients) != 1:
+                raise RuntimeError('Multiple Rex apps are connected; use new --client CLIENT to choose one, or --stay.')
+            client = clients[0]
+        actions = data('rex', '-C', client, 'actions', '--json')
+        if '"session.select"' not in json.dumps(actions):
+            raise RuntimeError(f'Rex client {client} does not offer session.select.')
+        run('rex', '-C', client, 'do', 'session.select', f'session_id={s["rex_session"]}')
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f'Agent created, but could not switch Rex: {error}', file=sys.stderr)
 
 
 def create(args, settings):
@@ -388,23 +447,23 @@ def create(args, settings):
     directory = STATE / 'sessions' / args.name
     if directory.exists():
         raise RuntimeError(f'Session directory already exists: {directory}')
-    source = Path(settings['source']).expanduser().resolve()
-    config = Path(args.config or settings['config']).expanduser().resolve()
+    source = settings['source']
+    config = (Path(args.config).expanduser().resolve() if args.config
+              else configured_path(settings['config']))
     if not config.is_file():
         raise RuntimeError(f'Config not found: {config}; pass --config PATH')
     json.loads(config.read_text())
-    revision = run('git', '-C', source, 'rev-parse', '--verify', args.ref + '^{commit}').stdout.strip()
     run('docker', 'info')
     run('docker', 'image', 'inspect', settings['image'])
     directory.mkdir(parents=True, mode=0o700)
-    s = dict(name=args.name, container='hound-factory-' + args.name,
+    s = dict(name=args.name, container='hound-pack-' + args.name,
              image=settings['image'], status='creating')
     persist(s)
     try:
         clone_source(source, directory / 'source')
-        run('git', '-C', directory / 'source', 'checkout', '-b', 'factory/' + args.name, revision)
-        run('git', '-C', directory / 'source', 'remote', 'set-url', 'origin',
-            'https://github.com/hound-search/hound.git')
+        s['revision'] = checkout_source(directory / 'source', args.name, args.ref)
+        s['repository'] = source
+        persist(s)
         (directory / 'runtime').mkdir()
         prepare_auth()
         prepare_profile(args.name)
@@ -427,52 +486,57 @@ def create(args, settings):
         s['status'] = 'running'
         persist(s)
         attach(s, settings)
-        print(f'{args.name}: http://localhost:{s["port"]} — run hound-run in the shell; shared login: ./factory login')
+        print(f'{args.name}: http://localhost:{s["port"]} — run hound-run in the shell; shared login: ./pack login')
     except Exception:
         s['status'] = 'needs-attention'
         persist(s)
         print(f'Partial session retained at {directory}; inspect it or use remove.', file=sys.stderr)
         raise
+    if not args.stay:
+        select_rex(s, args.client)
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Manage isolated Hound development containers with Pi and a shell in Rex.',
+        description='Hound Pack manages isolated development containers with Pi and a shell in Rex.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='''Getting started:
-  ./factory doctor                       Check local tools, paths and Docker
-  ./factory login                        Sign in to Codex and GitHub for all agents
-  ./factory image build                  Build the development image
-  ./factory new --config config.json      Create an agent with a random name
+  ./pack doctor                       Check local tools, paths and Docker
+  ./pack login                        Sign in to Codex and GitHub for all agents
+  ./pack image build                  Build the development image
+  ./pack new --config config.json      Create an agent with a random name
 
 Working with an agent:
-  ./factory list                         Find agent names, status and ports
-  ./factory zed clever-otter              Open its source in local Zed
-  ./factory exec clever-otter -- make validate
-  ./factory stop clever-otter             Stop it, keeping its files
-  ./factory start clever-otter            Restart it and reopen Rex
-  ./factory remove clever-otter           Remove it and archive its files
+  ./pack list                         Find agent names, status and ports
+  ./pack zed clever-otter              Open its source in local Zed
+  ./pack exec clever-otter -- make validate
+  ./pack stop clever-otter             Stop it, keeping its files
+  ./pack start clever-otter            Restart it and reopen Rex
+  ./pack remove clever-otter           Remove it and archive its files
 
 Each agent gets a hound-NAME Rex session with Pi and shell blocks. Run
 hound-run in its shell to build and start Hound. Host ports start at 6090
 by default; the container always uses 6080.
 
-Settings: factory.json beside this script. Local state, source checkouts,
-archives and shared credentials: .factory/ beside this script.
+Settings: pack.json beside this script. Local state, source checkouts,
+archives and shared credentials: .pack/ beside this script.
 Removing an agent preserves shared logins; --purge deletes its session files.
-Run ./factory COMMAND --help for command-specific options.''')
+Run ./pack COMMAND --help for command-specific options.''')
     subs = parser.add_subparsers(dest='action', required=True, title='commands', metavar='COMMAND')
 
     def command(name, summary, description=None):
         return subs.add_parser(name, help=summary, description=description or summary)
 
-    new = command('new', 'Create a container and Rex session with Pi and a shell',
-                  'Clone a committed Hound revision into an isolated development session. '
+    new = command('new', 'Create an agent and switch to its Rex session (unless --stay)',
+                  'Clone Hound fresh from GitHub into an isolated development session. '
                   'Omit NAME to generate a random adjective-noun name. Uses the shared '
-                  'logins from ./factory login. Run hound-run in the new shell to start Hound.')
+                  'logins from ./pack login. Run hound-run in the new shell to start Hound.')
     new.add_argument('name', nargs='?', metavar='NAME', help='Session name (default: random adjective-noun pair)')
-    new.add_argument('--config', metavar='PATH', help='Hound JSON config to copy (default: config path in factory.json)')
-    new.add_argument('--ref', default='HEAD', help='Committed revision in the source checkout')
+    new.add_argument('--config', metavar='PATH', help='Hound JSON config to copy (default: config path in pack.json)')
+    new.add_argument('--ref', default='HEAD', help='Remote branch, tag or commit (default: remote default branch HEAD)')
+    new.add_argument('--stay', action='store_true', help='Create the agent without switching your Rex app to it')
+    new.add_argument('--client', metavar='CLIENT',
+                     help='Rex app ID or label to switch (default: REX_CLIENT or the only connected app)')
     summaries = {
         'open': 'Open or recover the Rex window; start the container if stopped',
         'start': 'Start an existing container and open its Pi and shell blocks',
@@ -485,12 +549,12 @@ Run ./factory COMMAND --help for command-specific options.''')
     }
     details = {
         'remove': 'Remove the agent container and close its Rex window or session. '
-                  'Session files are moved to .factory/archive/NAME by default. '
+                  'Session files are moved to .pack/archive/NAME by default. '
                   '--purge permanently deletes them. Shared credentials and migration '
                   'backup containers are retained.',
         'exec': 'Run a command in the running container, with /session/source as its '
                 'working directory. Separate the command with --, for example: '
-                './factory exec clever-otter -- make validate',
+                './pack exec clever-otter -- make validate',
         'migrate-auth': 'Stop the agent first. Recreate its container with the shared '
                         'credential mount and original image, retaining the old stopped '
                         'container as a backup. Does not upgrade the image.',
@@ -499,7 +563,7 @@ Run ./factory COMMAND --help for command-specific options.''')
     }
     for action, summary in summaries.items():
         sub = command(action, summary, details.get(action))
-        sub.add_argument('name', metavar='NAME', help='Existing agent name (see ./factory list)')
+        sub.add_argument('name', metavar='NAME', help='Existing agent name (see ./pack list)')
         if action == 'remove':
             sub.add_argument('--purge', action='store_true', help='Also delete source and conversations (shared login is retained)')
         if action == 'exec':
@@ -510,7 +574,7 @@ Run ./factory COMMAND --help for command-specific options.''')
     command('login', 'Sign in to Codex and GitHub on your laptop for all agents',
             'Run Pi account login followed by GitHub browser login on your laptop. '
             'Requires local pi and gh commands; Docker is not required. Credentials '
-            'are stored privately under .factory/auth/ and shared with all agents.')
+            'are stored privately under .pack/auth/ and shared with all agents.')
     image = command('image', 'Build or verify the Hound development image',
                     'Build the configured image, or verify it by building a fresh Hound '
                     'clone and running make validate. Both operations need Docker and '
@@ -518,7 +582,7 @@ Run ./factory COMMAND --help for command-specific options.''')
     image.add_argument('operation', choices=['build', 'verify'],
                        help='build: build the image for your host user; verify: build Hound and run make validate')
     args = parser.parse_args()
-    settings = json.loads((ROOT / 'factory.json').read_text())
+    settings = json.loads((ROOT / 'pack.json').read_text())
     if args.action == 'zed':
         s = record(args.name)
         source = STATE / 'sessions' / s['name'] / 'source'
@@ -535,8 +599,9 @@ Run ./factory COMMAND --help for command-specific options.''')
             found = shutil.which(cmd)
             print(f'{cmd}: {found or "MISSING"}')
             failed |= not bool(found)
-        for key in ('source', 'config'):
-            path = Path(settings[key]).expanduser()
+        print(f'Source repository: {settings["source"]}')
+        for key in ('config',):
+            path = configured_path(settings[key])
             print(f'{key}: {path} ({"OK" if path.exists() else "MISSING"})')
             failed |= not path.exists()
         result = run('docker', 'info', check=False) if shutil.which('docker') else None
@@ -548,10 +613,9 @@ Run ./factory COMMAND --help for command-specific options.''')
                        '--build-arg', f'DEV_GID={os.getgid()}',
                        '-t', settings['image'], ROOT, capture=False).returncode
         # A fresh clone in a temporary container filesystem verifies the entire toolchain.
-        return run('docker', 'run', '--rm', '--mount',
-                   f'type=bind,source={Path(settings["source"]).expanduser().resolve()},target=/seed,readonly',
-                   settings['image'], 'bash', '-lc',
-                   'gh --version && cd /tmp && git -c safe.directory=/seed clone --no-local /seed hound && cd hound && make && make validate',
+        return run('docker', 'run', '--rm', settings['image'], 'bash', '-lc',
+                   'gh --version && gh stack --help > /dev/null && cd /tmp && git clone -- "$1" hound && cd hound && make && make validate',
+                   'pack-image-verify', settings['source'],
                    capture=False).returncode
     if args.action == 'exec':
         s = record(args.name)
@@ -579,7 +643,7 @@ Run ./factory COMMAND --help for command-specific options.''')
             if args.action in ('start', 'open'):
                 info = container(s)
                 if not has_shared_auth(info):
-                    raise RuntimeError(f'Session needs shared auth: ./factory stop {s["name"]}, then ./factory migrate-auth {s["name"]}')
+                    raise RuntimeError(f'Session needs shared auth: ./pack stop {s["name"]}, then ./pack migrate-auth {s["name"]}')
                 if not info['State']['Running']:
                     run('docker', 'start', s['container'])
                 attach(s, settings)
