@@ -1,0 +1,7 @@
+{
+  "source": "~/src/hound",
+  "config": "~/src/config/config.json",
+  "image": "hound-factory:dev",
+  "first_port": 6090,
+  "rex_session": null
+}

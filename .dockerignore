@@ -1,0 +1,5 @@
+*
+!Dockerfile
+!scripts/
+!scripts/hound-run
+!scripts/hound-toolchain.sh

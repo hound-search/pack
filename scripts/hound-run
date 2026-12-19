@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+cd /session/source
+make
+cd /session/runtime
+exec /session/source/bin/houndd --conf /session/runtime/config.json "$@"

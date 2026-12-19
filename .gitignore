@@ -1,0 +1,6 @@
+.factory/
+__pycache__/
+*.pyc
+/config.json
+.env
+.env.*

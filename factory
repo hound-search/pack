@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""Local Hound development sessions. Python 3.10+, no third-party packages."""
+import argparse
+import contextlib
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import random
+import shutil
+import socket
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+STATE = ROOT / '.factory'
+LABEL = 'dev.hound.factory'
+ADJECTIVES = tuple('''amber bold bright brisk calm clever coral cosmic crisp curious
+    daring eager emerald gentle golden happy hazy jolly kind lively lucky lunar
+    mellow merry misty nimble patient quiet rapid silver steady sunny swift vivid
+    warm wild'''.split())
+NOUNS = tuple('''badger bear birch brook cedar comet crane dolphin eagle elm falcon
+    fern finch forest fox glacier heron hill island kestrel lake lark maple meadow
+    moon otter owl panda pine raven river robin sparrow star tiger willow wolf
+    wren'''.split())
+
+
+def run(*args, capture=True, check=True, env=None):
+    result = subprocess.run([str(x) for x in args], text=True,
+                            env=env,
+                            stdout=subprocess.PIPE if capture else None,
+                            stderr=subprocess.PIPE if capture else None)
+    if check and result.returncode:
+        raise RuntimeError(f'{args[0]} failed: {(result.stderr or "").strip()}')
+    return result
+
+
+def data(*args):
+    return json.loads(run(*args).stdout)
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(value, indent=2) + '\n')
+    temp.chmod(0o600)
+    temp.replace(path)
+
+
+@contextlib.contextmanager
+def locked():
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    with (STATE / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def records():
+    return [json.loads(p.read_text()) for p in sorted((STATE / 'sessions').glob('*/session.json'))]
+
+
+def record(name):
+    validate_name(name)
+    path = STATE / 'sessions' / name / 'session.json'
+    if not path.exists():
+        raise RuntimeError(f'Unknown session: {name}')
+    return json.loads(path.read_text())
+
+
+def persist(s):
+    save(STATE / 'sessions' / s['name'] / 'session.json', s)
+
+
+def prepare_auth():
+    """Create the shared store without reading or overwriting credentials."""
+    directory = STATE / 'auth'
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory.chmod(0o700)
+    path = directory / 'auth.json'
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f'Expected a regular credential file: {path}')
+    else:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write('{}\n')
+    path.chmod(0o600)
+    return directory
+
+
+def login():
+    for executable in ('pi', 'gh'):
+        if not shutil.which(executable):
+            raise RuntimeError(f'Install {executable} on the laptop before running ./factory login')
+    with locked():
+        directory = prepare_auth()
+        environment = os.environ.copy()
+        environment['PI_CODING_AGENT_DIR'] = str(directory)
+        print('Signing in to Codex on this laptop…', flush=True)
+        result = run('pi', 'auth', 'login', 'openai-codex', env=environment,
+                     capture=False, check=False)
+        if result.returncode:
+            return result.returncode
+        print('Codex login saved for all factory agents.', flush=True)
+        github = directory / 'gh'
+        github.mkdir(mode=0o700, exist_ok=True)
+        github.chmod(0o700)
+        environment = environment.copy()
+        environment['GH_CONFIG_DIR'] = str(github)
+        # Keep gh's optional Git setup isolated from the laptop's normal config.
+        environment['GIT_CONFIG_GLOBAL'] = str(github / 'gitconfig')
+        for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN',
+                    'GITHUB_ENTERPRISE_TOKEN', 'GH_PROMPT_DISABLED'):
+            environment.pop(key, None)
+        print('Signing in to GitHub on this laptop…', flush=True)
+        try:
+            result = run('gh', 'auth', 'login', '--hostname', 'github.com',
+                         '--web', '--git-protocol', 'https', '--insecure-storage',
+                         env=environment, capture=False, check=False)
+        finally:
+            for name in ('hosts.yml', 'config.yml', 'gitconfig'):
+                path = github / name
+                if path.is_file():
+                    path.chmod(0o600)
+        if result.returncode == 0:
+            print('GitHub login saved for all factory agents.')
+        else:
+            print('GitHub login did not complete; the Codex login is retained.', file=sys.stderr)
+        return result.returncode
+
+
+def prepare_profile(name):
+    directory = STATE / 'sessions' / name / 'pi'
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = directory / 'auth.json'
+    target = '/factory-auth/auth.json'
+    if path.is_symlink() and os.readlink(path) == target:
+        return
+    if path.exists() or path.is_symlink():
+        backup = directory / 'auth.before-shared.json'
+        if backup.exists() or backup.is_symlink():
+            raise RuntimeError(f'Credential backup already exists: {backup}')
+        path.rename(backup)
+    path.symlink_to(target)
+
+
+def has_shared_auth(info):
+    return any(mount.get('Destination') == '/factory-auth'
+               and mount.get('Source') == str((STATE / 'auth').resolve())
+               and mount.get('RW') is True for mount in info.get('Mounts', []))
+
+
+def container_options(s):
+    directory = STATE / 'sessions' / s['name']
+    return ['--name', s['container'], '--label', f'{LABEL}={ROOT}',
+            '--label', f'{LABEL}.session={s["name"]}',
+            '-p', f'127.0.0.1:{s["port"]}:6080',
+            '--mount', f'type=bind,source={directory},target=/session',
+            '--mount', f'type=bind,source={STATE / "auth"},target=/factory-auth']
+
+
+def migrate_auth(s):
+    info = container(s)
+    if has_shared_auth(info):
+        print(f'{s["name"]} already uses shared authentication.')
+        return
+    if info['State']['Running']:
+        raise RuntimeError(f'Stop the session first: ./factory stop {s["name"]}')
+    prepare_auth()
+    # Preserve the old writable container layer as well as all bind-mounted data.
+    backup = s['container'] + '-pre-shared-auth'
+    run('docker', 'rename', s['container'], backup)
+    try:
+        prepare_profile(s['name'])
+        run('docker', 'create', *container_options(s), info['Image'])
+    except Exception:
+        # Docker can leave a created container behind even after a failed command.
+        remaining = run('docker', 'inspect', s['container'], check=False)
+        if remaining.returncode == 0:
+            container(s)
+            run('docker', 'rm', s['container'])
+        run('docker', 'rename', backup, s['container'])
+        profile = STATE / 'sessions' / s['name'] / 'pi'
+        link = profile / 'auth.json'
+        if link.is_symlink() and os.readlink(link) == '/factory-auth/auth.json':
+            link.unlink()
+            saved = profile / 'auth.before-shared.json'
+            if saved.exists() or saved.is_symlink():
+                saved.rename(link)
+        raise
+    if s.get('window'):
+        close_window(s)
+    s['auth_backup_container'] = backup
+    s['status'] = 'stopped'
+    persist(s)
+    print(f'Migrated {s["name"]}. Start with ./factory start {s["name"]}')
+    print(f'Old stopped container retained: {backup}')
+
+
+def clone_source(source, destination):
+    # Host init.defaultRefFormat may select reftable, which Bookworm Git cannot
+    # read. The explicit format also overrides GIT_DEFAULT_REF_FORMAT.
+    run('git', 'clone', '--ref-format=files', '--no-hardlinks', source, destination)
+
+
+def repair_git(s):
+    if container(s)['State']['Running']:
+        raise RuntimeError(f'Stop the session first: ./factory stop {s["name"]}')
+    source = STATE / 'sessions' / s['name'] / 'source'
+    # Git performs the conversion; never remove the extension from config by
+    # hand. Object files, working-tree changes and the index are left in place.
+    run('git', '-C', source, 'refs', 'migrate', '--ref-format=files')
+    print(f'Repaired Git reference storage for {s["name"]}; start it with ./factory start {s["name"]}')
+
+
+def validate_name(name):
+    if not re.fullmatch(r'[a-z][a-z0-9-]{0,47}', name):
+        raise RuntimeError('Names must start with a lowercase letter and contain up to 48 lowercase letters, digits or hyphens.')
+
+
+def generate_name():
+    """Choose a readable adjective-noun pair, excluding active and archived names.
+
+    Inspired by buildname's word-pair strategy, using fresh randomness rather
+    than a version hash so sessions from the same commit have distinct names.
+    Called under the factory lock before any session is created.
+    """
+    reserved = set()
+    for category in ('sessions', 'archive'):
+        directory = STATE / category
+        if directory.exists():
+            reserved.update(path.name for path in directory.iterdir())
+    available = [f'{adjective}-{noun}' for adjective in ADJECTIVES for noun in NOUNS
+                 if f'{adjective}-{noun}' not in reserved]
+    if not available:
+        raise RuntimeError('All generated session names are in use; supply an explicit name.')
+    return random.choice(available)
+
+
+def available_port(first, reserved):
+    for port in range(first, 65536):
+        if port in reserved:
+            continue
+        with socket.socket() as sock:
+            try:
+                sock.bind(('127.0.0.1', port))
+                return port
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+    raise RuntimeError('No available ports')
+
+
+def container(s):
+    result = run('docker', 'inspect', s['container'], check=False)
+    if result.returncode:
+        raise RuntimeError(f'Cannot inspect container {s["container"]}: {result.stderr.strip()}')
+    info = json.loads(result.stdout)[0]
+    if info['Config'].get('Labels', {}).get(LABEL) != str(ROOT):
+        raise RuntimeError('Container ownership label does not match this factory')
+    return info
+
+
+def rex_windows(target):
+    """Only a confirmed missing target is recoverable; connection errors surface."""
+    try:
+        windows = data('rex', 'window', 'ls', '-s', target, '--json')
+    except RuntimeError as error:
+        if f'session target "{target}" not found' in str(error):
+            return None
+        raise
+    if isinstance(windows, dict):
+        windows = windows.get('windows', [])
+    return windows
+
+
+def forget_rex(s, settings, target):
+    if settings.get('rex_session') == target:
+        settings['rex_session'] = None
+        save(ROOT / 'factory.json', settings)
+    if s.get('rex_session') == target:
+        for key in ('rex_session', 'window', 'pi_block', 'shell_block'):
+            s.pop(key, None)
+        persist(s)
+
+
+def close_window(s):
+    windows = rex_windows(s['rex_session']) or []
+    if any(w.get('window_id', w.get('id')) == s['window'] for w in windows):
+        run('rex', 'window', 'close', '-s', s['rex_session'], s['window'])
+    for key in ('window', 'pi_block', 'shell_block'):
+        s.pop(key, None)
+    persist(s)
+
+
+def release_rex(s, settings):
+    """End the last agent's session before Rex creates a replacement shell."""
+    target = s.get('rex_session')
+    if not target:
+        return
+    windows = rex_windows(target)
+    if windows is None:
+        forget_rex(s, settings, target)
+        return
+    window_ids = {w.get('window_id', w.get('id')) for w in windows}
+    others = any(r['name'] != s['name'] and r.get('rex_session') == target
+                 for r in records())
+    if not others and window_ids <= {s.get('window')}:
+        run('rex', 'kill', target)
+        if settings.get('rex_session') == target:
+            settings['rex_session'] = None
+            save(ROOT / 'factory.json', settings)
+        for key in ('rex_session', 'window', 'pi_block', 'shell_block'):
+            s.pop(key, None)
+        persist(s)
+    else:
+        if s.get('window'):
+            close_window(s)
+        s.pop('rex_session', None)
+        s.pop('rex_label', None)
+        persist(s)
+
+
+def attach(s, settings):
+    """Reuse the existing window; never infer a target from REX_BLOCK."""
+    target = None
+    windows = []
+    # Each agent owns its Rex session. Never borrow another agent's saved target.
+    candidates = (s.get('rex_session'),)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        found = rex_windows(candidate)
+        if found is not None:
+            target, windows = candidate, found
+            break
+        forget_rex(s, settings, candidate)
+        print(f'Rex session {candidate} no longer exists; recovering.')
+    label = f'hound-{s["name"]}'
+    if target and s.get('rex_label') != label:
+        shared = any(r['name'] != s['name'] and r.get('rex_session') == target
+                     for r in records())
+        if not shared:
+            run('rex', 'session', 'rename', target, label)
+            s['rex_label'] = label
+            persist(s)
+        else:
+            print('Legacy shared Rex session retained; stop and start this agent to give it a dedicated session.')
+    reuse = False
+    if s.get('window') and s.get('rex_session') == target:
+        if any(w.get('window_id', w.get('id')) == s['window'] for w in windows):
+            if s.get('shell_block'):
+                print(f'Window already open: {s["window"]}')
+                return
+            reuse = True
+    command = ['docker', 'exec', '-it', '-w', '/session/source', s['container'],
+               'pi', '--agent-dir', '/session/pi']
+    if reuse:
+        pass
+    elif target:
+        created = data('rex', 'window', 'new', '-s', target,
+                       f'{s["name"]} :{s["port"]}', '--shell=none', '--json', '--', *command)
+        s['rex_session'] = target
+        s['window'] = created['window_id']
+        s['pi_block'] = created['block_ids'][0]
+    else:
+        created = data('rex', 'new', label, '--window',
+                       f'{s["name"]} :{s["port"]}', '--shell=none', '--json', '--', *command)
+        s['rex_session'] = created['session_id']
+        initial = created['initial_windows'][0]
+        s['window'] = initial['window_id']
+        s['pi_block'] = initial['block_ids'][0]
+        s['rex_label'] = label
+    persist(s)  # Keep IDs even if the split fails.
+    split = data('rex', 'split', '-s', s['rex_session'], '-b', s['pi_block'],
+                 '--split=right', '--ratio', '45', '--label', 'Shell',
+                 '--focus=false', '--shell=none', '--json', '--',
+                 'docker', 'exec', '-it', '-w', '/session/source', s['container'], 'bash', '-l')
+    s['shell_block'] = split['block_ids'][0]
+    persist(s)
+
+
+def create(args, settings):
+    validate_name(args.name)
+    directory = STATE / 'sessions' / args.name
+    if directory.exists():
+        raise RuntimeError(f'Session directory already exists: {directory}')
+    source = Path(settings['source']).expanduser().resolve()
+    config = Path(args.config or settings['config']).expanduser().resolve()
+    if not config.is_file():
+        raise RuntimeError(f'Config not found: {config}; pass --config PATH')
+    json.loads(config.read_text())
+    revision = run('git', '-C', source, 'rev-parse', '--verify', args.ref + '^{commit}').stdout.strip()
+    run('docker', 'info')
+    run('docker', 'image', 'inspect', settings['image'])
+    directory.mkdir(parents=True, mode=0o700)
+    s = dict(name=args.name, container='hound-factory-' + args.name,
+             image=settings['image'], status='creating')
+    persist(s)
+    try:
+        clone_source(source, directory / 'source')
+        run('git', '-C', directory / 'source', 'checkout', '-b', 'factory/' + args.name, revision)
+        run('git', '-C', directory / 'source', 'remote', 'set-url', 'origin',
+            'https://github.com/hound-search/hound.git')
+        (directory / 'runtime').mkdir()
+        prepare_auth()
+        prepare_profile(args.name)
+        shutil.copyfile(config, directory / 'runtime' / 'config.json')
+        (directory / 'runtime' / 'config.json').chmod(0o600)
+        reserved = {r['port'] for r in records() if 'port' in r}
+        first = int(settings['first_port'])
+        while True:
+            s['port'] = available_port(first, reserved)
+            persist(s)
+            result = run('docker', 'run', '-d', *container_options(s),
+                         s['image'], check=False)
+            if result.returncode == 0:
+                break
+            if 'port is already allocated' not in result.stderr and 'address already in use' not in result.stderr:
+                raise RuntimeError(result.stderr.strip())
+            container(s)  # Verify ownership before removing a failed container.
+            run('docker', 'rm', s['container'])
+            first = s['port'] + 1
+        s['status'] = 'running'
+        persist(s)
+        attach(s, settings)
+        print(f'{args.name}: http://localhost:{s["port"]} — run hound-run in the shell; shared login: ./factory login')
+    except Exception:
+        s['status'] = 'needs-attention'
+        persist(s)
+        print(f'Partial session retained at {directory}; inspect it or use remove.', file=sys.stderr)
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Manage isolated Hound development containers with Pi and a shell in Rex.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''Getting started:
+  ./factory doctor                       Check local tools, paths and Docker
+  ./factory login                        Sign in to Codex and GitHub for all agents
+  ./factory image build                  Build the development image
+  ./factory new --config config.json      Create an agent with a random name
+
+Working with an agent:
+  ./factory list                         Find agent names, status and ports
+  ./factory zed clever-otter              Open its source in local Zed
+  ./factory exec clever-otter -- make validate
+  ./factory stop clever-otter             Stop it, keeping its files
+  ./factory start clever-otter            Restart it and reopen Rex
+  ./factory remove clever-otter           Remove it and archive its files
+
+Each agent gets a hound-NAME Rex session with Pi and shell blocks. Run
+hound-run in its shell to build and start Hound. Host ports start at 6090
+by default; the container always uses 6080.
+
+Settings: factory.json beside this script. Local state, source checkouts,
+archives and shared credentials: .factory/ beside this script.
+Removing an agent preserves shared logins; --purge deletes its session files.
+Run ./factory COMMAND --help for command-specific options.''')
+    subs = parser.add_subparsers(dest='action', required=True, title='commands', metavar='COMMAND')
+
+    def command(name, summary, description=None):
+        return subs.add_parser(name, help=summary, description=description or summary)
+
+    new = command('new', 'Create a container and Rex session with Pi and a shell',
+                  'Clone a committed Hound revision into an isolated development session. '
+                  'Omit NAME to generate a random adjective-noun name. Uses the shared '
+                  'logins from ./factory login. Run hound-run in the new shell to start Hound.')
+    new.add_argument('name', nargs='?', metavar='NAME', help='Session name (default: random adjective-noun pair)')
+    new.add_argument('--config', metavar='PATH', help='Hound JSON config to copy (default: config path in factory.json)')
+    new.add_argument('--ref', default='HEAD', help='Committed revision in the source checkout')
+    summaries = {
+        'open': 'Open or recover the Rex window; start the container if stopped',
+        'start': 'Start an existing container and open its Pi and shell blocks',
+        'stop': 'Close the agent in Rex and stop its container; preserve all files',
+        'remove': 'Remove the container and Rex window; archive session files',
+        'exec': 'Run a command in the agent container from its source directory',
+        'migrate-auth': 'Recreate a stopped legacy container with shared authentication',
+        'repair-git': 'Convert a stopped agent checkout to compatible Git reference storage',
+        'zed': 'Open an agent source directory in Zed on your laptop',
+    }
+    details = {
+        'remove': 'Remove the agent container and close its Rex window or session. '
+                  'Session files are moved to .factory/archive/NAME by default. '
+                  '--purge permanently deletes them. Shared credentials and migration '
+                  'backup containers are retained.',
+        'exec': 'Run a command in the running container, with /session/source as its '
+                'working directory. Separate the command with --, for example: '
+                './factory exec clever-otter -- make validate',
+        'migrate-auth': 'Stop the agent first. Recreate its container with the shared '
+                        'credential mount and original image, retaining the old stopped '
+                        'container as a backup. Does not upgrade the image.',
+        'repair-git': 'Stop the agent first. Use the laptop Git to convert reference '
+                      'storage to files, preserving commits, staged changes and working files.',
+    }
+    for action, summary in summaries.items():
+        sub = command(action, summary, details.get(action))
+        sub.add_argument('name', metavar='NAME', help='Existing agent name (see ./factory list)')
+        if action == 'remove':
+            sub.add_argument('--purge', action='store_true', help='Also delete source and conversations (shared login is retained)')
+        if action == 'exec':
+            sub.add_argument('command', nargs=argparse.REMAINDER, metavar='COMMAND',
+                             help='Command and arguments after -- (container must be running)')
+    command('list', 'List agent names, container status and local ports')
+    command('doctor', 'Check required host tools, configured paths and Docker access')
+    command('login', 'Sign in to Codex and GitHub on your laptop for all agents',
+            'Run Pi account login followed by GitHub browser login on your laptop. '
+            'Requires local pi and gh commands; Docker is not required. Credentials '
+            'are stored privately under .factory/auth/ and shared with all agents.')
+    image = command('image', 'Build or verify the Hound development image',
+                    'Build the configured image, or verify it by building a fresh Hound '
+                    'clone and running make validate. Both operations need Docker and '
+                    'network access. Rebuilding does not update existing containers.')
+    image.add_argument('operation', choices=['build', 'verify'],
+                       help='build: build the image for your host user; verify: build Hound and run make validate')
+    args = parser.parse_args()
+    settings = json.loads((ROOT / 'factory.json').read_text())
+    if args.action == 'zed':
+        s = record(args.name)
+        source = STATE / 'sessions' / s['name'] / 'source'
+        if not source.is_dir():
+            raise RuntimeError(f'Source directory not found: {source}')
+        if not shutil.which('zed'):
+            raise RuntimeError('Zed CLI not found; install it from Zed with the "cli: install" command.')
+        return run('zed', source, capture=False, check=False).returncode
+    if args.action == 'login':
+        return login()
+    if args.action == 'doctor':
+        failed = False
+        for cmd in ('python3', 'git', 'docker', 'rex', 'pi', 'gh'):
+            found = shutil.which(cmd)
+            print(f'{cmd}: {found or "MISSING"}')
+            failed |= not bool(found)
+        for key in ('source', 'config'):
+            path = Path(settings[key]).expanduser()
+            print(f'{key}: {path} ({"OK" if path.exists() else "MISSING"})')
+            failed |= not path.exists()
+        result = run('docker', 'info', check=False) if shutil.which('docker') else None
+        print('Docker engine: ' + ('OK' if result and not result.returncode else 'UNAVAILABLE'))
+        return int(failed or not result or result.returncode != 0)
+    if args.action == 'image':
+        if args.operation == 'build':
+            return run('docker', 'build', '--build-arg', f'DEV_UID={os.getuid()}',
+                       '--build-arg', f'DEV_GID={os.getgid()}',
+                       '-t', settings['image'], ROOT, capture=False).returncode
+        # A fresh clone in a temporary container filesystem verifies the entire toolchain.
+        return run('docker', 'run', '--rm', '--mount',
+                   f'type=bind,source={Path(settings["source"]).expanduser().resolve()},target=/seed,readonly',
+                   settings['image'], 'bash', '-lc',
+                   'gh --version && cd /tmp && git -c safe.directory=/seed clone --no-local /seed hound && cd hound && make && make validate',
+                   capture=False).returncode
+    if args.action == 'exec':
+        s = record(args.name)
+        container(s)
+        command = args.command
+        if command[:1] == ['--']:
+            command = command[1:]
+        if not command:
+            raise RuntimeError('Supply a command after --')
+        return run('docker', 'exec', '-i', '-w', '/session/source', s['container'], *command,
+                   capture=False, check=False).returncode
+    with locked():
+        if args.action == 'new':
+            if args.name is None:
+                args.name = generate_name()
+                print(f'Session name: {args.name}')
+            create(args, settings)
+        elif args.action == 'list':
+            for s in records():
+                result = run('docker', 'inspect', '--format', '{{.State.Status}}', s['container'], check=False)
+                status = result.stdout.strip() if not result.returncode else 'unavailable'
+                print(f'{s["name"]:24} {status:12} localhost:{s.get("port", "-")}')
+        else:
+            s = record(args.name)
+            if args.action in ('start', 'open'):
+                info = container(s)
+                if not has_shared_auth(info):
+                    raise RuntimeError(f'Session needs shared auth: ./factory stop {s["name"]}, then ./factory migrate-auth {s["name"]}')
+                if not info['State']['Running']:
+                    run('docker', 'start', s['container'])
+                attach(s, settings)
+                s['status'] = 'running'
+                persist(s)
+            elif args.action == 'migrate-auth':
+                migrate_auth(s)
+            elif args.action == 'repair-git':
+                repair_git(s)
+            elif args.action == 'stop':
+                container(s)
+                release_rex(s, settings)
+                run('docker', 'stop', s['container'])
+                s['status'] = 'stopped'
+                persist(s)
+            elif args.action == 'remove':
+                # Missing containers are allowed, but engine errors must not delete state.
+                run('docker', 'info')
+                existing = run('docker', 'inspect', s['container'], check=False)
+                if existing.returncode == 0:
+                    container(s)
+                elif 'No such' not in existing.stderr:
+                    raise RuntimeError(existing.stderr.strip())
+                # Close Rex first: ending docker exec can otherwise cause Rex to
+                # replace the last terminal with an untracked shell window.
+                release_rex(s, settings)
+                if existing.returncode == 0:
+                    run('docker', 'rm', '-f', s['container'])
+                directory = STATE / 'sessions' / s['name']
+                if args.purge:
+                    shutil.rmtree(directory)
+                else:
+                    archive = STATE / 'archive' / s['name']
+                    archive.parent.mkdir(exist_ok=True)
+                    if archive.exists():
+                        raise RuntimeError(f'Archive exists: {archive}; session files retained')
+                    directory.rename(archive)
+                    print(f'Source, credentials and conversations retained at {archive}')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, ValueError, KeyError) as error:
+        print(f'Error: {error}', file=sys.stderr)
+        sys.exit(1)
