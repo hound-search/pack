@@ -95,6 +95,26 @@ class PackTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(tracking.returncode, 0)
 
+    def test_fresh_clone_copies_host_git_identity_into_local_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host = root / 'host'
+            remote = root / 'remote'
+            destination = root / 'clone'
+            with patch.object(pack, 'ROOT', host), patch.dict(os.environ, {
+                    'GIT_CONFIG_GLOBAL': str(root / 'gitconfig'),
+                    'GIT_CONFIG_NOSYSTEM': '1'}):
+                pack.run('git', 'init', '--ref-format=files', host)
+                pack.run('git', 'init', '--ref-format=files', remote)
+                pack.run('git', 'config', '--global', 'user.name', 'Global Name')
+                pack.run('git', 'config', '--global', 'user.email', 'host@example.invalid')
+                pack.run('git', '-C', host, 'config', '--local', 'user.name', 'Local Name')
+                pack.clone_source(remote.as_uri(), destination)
+                self.assertEqual(pack.run('git', '-C', destination, 'config', '--local',
+                                          '--get', 'user.name').stdout.strip(), 'Local Name')
+                self.assertEqual(pack.run('git', '-C', destination, 'config', '--local',
+                                          '--get', 'user.email').stdout.strip(), 'host@example.invalid')
+
     def test_image_verification_clones_remote_without_local_source_mount(self):
         with patch.object(pack.sys, 'argv', ['pack', 'image', 'verify']), \
              patch.object(pack, 'run') as run:
@@ -307,6 +327,18 @@ class PackTests(unittest.TestCase):
             self.assertEqual(github.stat().st_mode & 0o777, 0o700)
             self.assertEqual((github / 'hosts.yml').stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads((Path(directory) / 'auth' / 'auth.json').read_text()), {'test': 'placeholder'})
+
+    def test_github_only_login_skips_pi(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(pack, 'STATE', Path(directory)), \
+             patch.object(pack.sys, 'argv', ['pack', 'login', '--github-only']), \
+             patch.object(pack.shutil, 'which', side_effect=lambda name: '/bin/gh' if name == 'gh' else None), \
+             patch.object(pack, 'run') as run, patch('builtins.print'):
+            run.return_value.returncode = 0
+            self.assertEqual(pack.main(), 0)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[:3], ('gh', 'auth', 'login'))
+            self.assertEqual(run.call_args.kwargs['env']['GH_CONFIG_DIR'], str(Path(directory) / 'auth' / 'gh'))
 
     def test_login_checks_both_host_tools_before_authenticating(self):
         with patch.object(pack.shutil, 'which', side_effect=lambda name: '/bin/pi' if name == 'pi' else None), \

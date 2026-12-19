@@ -123,20 +123,21 @@ def prepare_auth():
     return directory
 
 
-def login():
-    for executable in ('pi', 'gh'):
+def login(github_only=False):
+    for executable in (('gh',) if github_only else ('pi', 'gh')):
         if not shutil.which(executable):
             raise RuntimeError(f'Install {executable} on the laptop before running ./pack login')
     with locked():
         directory = prepare_auth()
         environment = os.environ.copy()
-        environment['PI_CODING_AGENT_DIR'] = str(directory)
-        print('Signing in to Codex on this laptop…', flush=True)
-        result = run('pi', 'auth', 'login', 'openai-codex', env=environment,
-                     capture=False, check=False)
-        if result.returncode:
-            return result.returncode
-        print('Codex login saved for all pack agents.', flush=True)
+        if not github_only:
+            environment['PI_CODING_AGENT_DIR'] = str(directory)
+            print('Signing in to Codex on this laptop…', flush=True)
+            result = run('pi', 'auth', 'login', 'openai-codex', env=environment,
+                         capture=False, check=False)
+            if result.returncode:
+                return result.returncode
+            print('Codex login saved for all pack agents.', flush=True)
         github = directory / 'gh'
         github.mkdir(mode=0o700, exist_ok=True)
         github.chmod(0o700)
@@ -236,6 +237,16 @@ def clone_source(source, destination):
     # Host init.defaultRefFormat may select reftable, which Bookworm Git cannot
     # read. The explicit format also overrides GIT_DEFAULT_REF_FORMAT.
     run('git', 'clone', '--ref-format=files', '--no-local', '--', source, destination)
+    # The container has its own home directory, so persist the host identity
+    # in the checkout's Git config, where both host and container can use it.
+    for key in ('user.name', 'user.email'):
+        result = run('git', '-C', ROOT, 'config', '--get', key, check=False)
+        if result.returncode == 1:
+            continue  # The host does not have this setting configured.
+        if result.returncode:
+            raise RuntimeError(f'git config failed: {result.stderr.strip()}')
+        run('git', '-C', destination, 'config', '--local', '--', key,
+            result.stdout.removesuffix('\n'))
 
 
 def checkout_source(directory, name, ref):
@@ -608,10 +619,12 @@ Run ./pack COMMAND --help for command-specific options.''')
                              help='Command and arguments after -- (container must be running)')
     command('list', 'List agent names, container status and local ports')
     command('doctor', 'Check required host tools, configured paths and Docker access')
-    command('login', 'Sign in to Codex and GitHub on your laptop for all agents',
+    login_command = command('login', 'Sign in to Codex and GitHub on your laptop for all agents',
             'Run Pi account login followed by GitHub browser login on your laptop. '
             'Requires local pi and gh commands; Docker is not required. Credentials '
             'are stored privately under .pack/auth/ and shared with all agents.')
+    login_command.add_argument('--github-only', action='store_true',
+                               help='Sign in to GitHub without repeating Codex login')
     image = command('image', 'Build or verify the Hound development image',
                     'Build the configured image, or verify it by building a fresh Hound '
                     'clone and running make validate. Both operations need Docker and '
@@ -629,7 +642,7 @@ Run ./pack COMMAND --help for command-specific options.''')
             raise RuntimeError('Zed CLI not found; install it from Zed with the "cli: install" command.')
         return run('zed', source, capture=False, check=False).returncode
     if args.action == 'login':
-        return login()
+        return login(args.github_only)
     if args.action == 'doctor':
         failed = False
         for cmd in ('python3', 'git', 'docker', 'rex', 'pi', 'gh'):
@@ -651,7 +664,7 @@ Run ./pack COMMAND --help for command-specific options.''')
                        '-t', settings['image'], ROOT, capture=False).returncode
         # A fresh clone in a temporary container filesystem verifies the entire toolchain.
         return run('docker', 'run', '--rm', settings['image'], 'bash', '-lc',
-                   'gh --version && gh stack --help > /dev/null && fd --version && rg --version && jq --version && vim --version && cd /tmp && git clone -- "$1" hound && cd hound && make && make validate',
+                   'gh --version && gh stack --help > /dev/null && gs --help > /dev/null && fd --version && rg --version && jq --version && vim --version && cd /tmp && git clone -- "$1" hound && cd hound && make && make validate',
                    'pack-image-verify', settings['source'],
                    capture=False).returncode
     if args.action == 'exec':

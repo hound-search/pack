@@ -44,9 +44,10 @@ COPY --chmod=644 scripts/hound-toolchain.sh /etc/profile.d/hound-toolchain.sh
 ENV GOPATH=/home/developer/go
 ENV GH_CONFIG_DIR=/pack-auth/gh
 ENV XDG_DATA_HOME=/home/developer/.local/share
-ENV PATH=/usr/local/go/bin:/home/developer/go/bin:/usr/local/bin:/usr/bin:/bin
+ENV PATH=/home/developer/.local/bin:/usr/local/go/bin:/home/developer/go/bin:/usr/local/bin:/usr/bin:/bin
 USER developer
-RUN gh stack --help > /dev/null && fd --version && rg --version && jq --version && vim --version
+RUN gh stack --help > /dev/null && gh stack alias && gs --help > /dev/null \
+    && fd --version && rg --version && jq --version && vim --version
 WORKDIR /session/source
 EXPOSE 6080
 ENTRYPOINT ["/usr/bin/tini", "--"]

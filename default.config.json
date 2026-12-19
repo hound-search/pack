@@ -14,7 +14,10 @@
       "url": "https://github.com/phan/phan.git"
     },
     "Tinycast": {
-      "url": "https://github.com/abue-ammar/tinycast.git"
+      "url": "https://github.com/abue-ammar/tinycast.git",
+      "vcs-config": {
+        "ref": "main"
+      }
     }
   }
 }

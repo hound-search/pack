@@ -62,6 +62,8 @@ The directory is private (mode 700), with configuration files restricted to mode
 600. GitHub's optional Git setup is directed to a pack-specific Git config,
 preserving the laptop's normal Git configuration. If GitHub login fails, the
 command returns its failure status and retains the completed Codex login.
+Use `./pack login --github-only` to sign in to GitHub separately. Running agents
+with the shared authentication mount can use those credentials immediately.
 
 The development image includes GitHub CLI 2.108.0, sets
 `GH_CONFIG_DIR=/pack-auth/gh`, and configures Git to use `gh` as the HTTPS
@@ -73,10 +75,10 @@ image and must be recreated to gain the installed CLI and environment settings;
 restarting them or running `migrate-auth` does not upgrade their image.
 
 Agents also include [github/gh-stack](https://github.com/github/gh-stack), pinned
-to v0.3.0, for stacked pull requests. Run `gh stack --help` in an agent to see its
+to v0.3.0, for stacked pull requests. Run `gs --help` or `gh stack --help` in an agent to see its
 commands. It uses the shared GitHub login from `./pack login`. Rebuild the image
 and create new agents to get the extension; existing containers keep their old
-image. Both the image build and `./pack image verify` check that `gh stack` runs.
+image. Both the image build and `./pack image verify` check that `gh stack` and `gs` run.
 
 All new agents share that writable credential directory, including Pi's token
 refresh lock files. Each session's `pi/auth.json` links to the common store inside
@@ -153,6 +155,8 @@ to start from another remote revision, for example `./pack new --ref main`.
 The repository URL is configured by `source` in `pack.json`; existing agents
 keep their current checkouts. New agent state records the repository and starting
 commit. Creation requires network access; public HTTPS cloning needs no login.
+Pack copies the host Git `user.name` and `user.email` settings, as resolved
+from the Pack directory, into each new checkout's local Git configuration.
 When starting from a remote branch (including the default HEAD), `pack/NAME`
 tracks that branch, so `git pull` works from the agent branch. Starting from a
 tag, commit or separately fetched ref leaves upstream tracking unset.
@@ -196,7 +200,7 @@ The image provides `fd` using Debian's `fd-find` package and an `fd` symlink, pl
 
 Run orchestration tests with `python3 -m unittest discover -s tests -v`.
 
-The image restores Go's PATH in `/etc/profile.d/hound-toolchain.sh` for login
+The image restores Go's PATH and `~/.local/bin` in `/etc/profile.d/hound-toolchain.sh` for login
 shells. In a container created with an older image, fix the current shell with
-`export PATH="/usr/local/go/bin:/home/developer/go/bin:$PATH"`. Rebuild the image
+`export PATH="$HOME/.local/bin:/usr/local/go/bin:/home/developer/go/bin:$PATH"`. Rebuild the image
 for future sessions; existing containers continue using their original image.
