@@ -1,5 +1,7 @@
 # Hound Pack
 
+![Four happy hounds together in a sunny meadow](imgs/hound-pack.png)
+
 Hound Pack makes it easy to work on multiple changes to [Hound](https://github.com/hound-search/hound) at the same time, using a separate AI coding agent and development environment for each change.
 
 Each agent runs independently with the following resources.
