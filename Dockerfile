@@ -8,8 +8,8 @@ ARG TARGETARCH
 ARG DEV_UID=1000
 ARG DEV_GID=1000
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash build-essential ca-certificates curl fd-find git openssh-client ripgrep rsync \
-    subversion mercurial brz tini python3 \
+    bash build-essential ca-certificates curl fd-find git jq openssh-client ripgrep rsync \
+    subversion mercurial brz tini python3 vim \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && archive="gh_${GH_VERSION}_linux_${TARGETARCH}.tar.gz" \
@@ -46,7 +46,7 @@ ENV GH_CONFIG_DIR=/pack-auth/gh
 ENV XDG_DATA_HOME=/home/developer/.local/share
 ENV PATH=/usr/local/go/bin:/home/developer/go/bin:/usr/local/bin:/usr/bin:/bin
 USER developer
-RUN gh stack --help > /dev/null && fd --version && rg --version
+RUN gh stack --help > /dev/null && fd --version && rg --version && jq --version && vim --version
 WORKDIR /session/source
 EXPOSE 6080
 ENTRYPOINT ["/usr/bin/tini", "--"]

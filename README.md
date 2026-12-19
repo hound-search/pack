@@ -109,6 +109,13 @@ container port 6080 at http://localhost:6090; later sessions use the next availa
 port. Hound must listen on all container interfaces. Indexing may delay readiness.
 The server stays in the shell foreground; stop it with Ctrl-C.
 
+The source directory contains `config.json` as a relative symlink to
+`../runtime/config.json`. It works both on your laptop and inside the container;
+editing either path changes the same session configuration. The symlink is
+excluded from Git locally, and Pack never replaces an existing file or a
+different symlink. `open NAME` and `start NAME` add the link to older sessions
+when it is missing. Use `hound-run` to keep index data in the runtime directory.
+
 ```sh
 ./pack list
 ./pack exec fix-search -- make validate
@@ -146,6 +153,11 @@ to start from another remote revision, for example `./pack new --ref main`.
 The repository URL is configured by `source` in `pack.json`; existing agents
 keep their current checkouts. New agent state records the repository and starting
 commit. Creation requires network access; public HTTPS cloning needs no login.
+When starting from a remote branch (including the default HEAD), `pack/NAME`
+tracks that branch, so `git pull` works from the agent branch. Starting from a
+tag, commit or separately fetched ref leaves upstream tracking unset.
+For an older agent based on main, set tracking once with
+`git branch --set-upstream-to=origin/main`, then run `git pull`.
 Session clones explicitly use Git's `files` reference format, overriding a host
 default of `reftable` so the container's Debian Git can read them. If an older
 session reports an unsupported `refstorage` extension, convert it using your
@@ -173,7 +185,7 @@ image until removed and recreated. Image verification builds a fresh clone and
 runs `make validate`; it requires network access for dependencies.
 
 Toolchain: Go 1.27.1, Node 26, Pi 1.10.0, GitHub CLI 2.108.0, gh-stack 0.3.0,
-fd, ripgrep (`rg`), C/C++ tools, Make, Git and additional
+fd, ripgrep (`rg`), jq, Vim, C/C++ tools, Make, Git and additional
 VCS clients. The image build matches the development user's UID/GID to your host
 account so it can access private bind-mounted files. Build it using this CLI on
 the machine where it will run. Node and Debian base tags receive upstream updates; this is a local

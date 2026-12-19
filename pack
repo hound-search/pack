@@ -79,6 +79,32 @@ def configured_path(value):
     return (path if path.is_absolute() else ROOT / path).resolve()
 
 
+def ensure_source_config(name):
+    directory = STATE / 'sessions' / name
+    source = directory / 'source'
+    config = source / 'config.json'
+    target = '../runtime/config.json'
+    if not (directory / 'runtime' / 'config.json').is_file():
+        raise RuntimeError(f'Runtime config not found for {name}')
+    tracked = run('git', '-C', source, 'ls-files', '--error-unmatch', '--',
+                  'config.json', check=False)
+    if tracked.returncode == 0:
+        raise RuntimeError(f'Refusing to replace tracked source config: {config}')
+    if config.exists() or config.is_symlink():
+        if not config.is_symlink() or os.readlink(config) != target:
+            raise RuntimeError(f'Source config already exists; leaving it unchanged: {config}')
+    exclude = Path(run('git', '-C', source, 'rev-parse', '--git-path', 'info/exclude').stdout.strip())
+    if not exclude.is_absolute():
+        exclude = source / exclude
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude.read_text() if exclude.exists() else ''
+    if '/config.json' not in existing.splitlines():
+        with exclude.open('a') as stream:
+            stream.write(('\n' if existing and not existing.endswith('\n') else '') + '/config.json\n')
+    if not config.is_symlink():
+        config.symlink_to(target)
+
+
 def prepare_auth():
     """Create the shared store without reading or overwriting credentials."""
     directory = STATE / 'auth'
@@ -215,11 +241,17 @@ def clone_source(source, destination):
 def checkout_source(directory, name, ref):
     """Resolve a remote branch, tag or commit in the fresh clone."""
     revision = None
+    upstream = None
     for candidate in (f'refs/remotes/origin/{ref}', f'refs/tags/{ref}', ref):
         result = run('git', '-C', directory, 'rev-parse', '--verify', '--end-of-options',
                      candidate + '^{commit}', check=False)
         if result.returncode == 0:
             revision = result.stdout.strip()
+            if candidate.startswith('refs/remotes/origin/'):
+                upstream = candidate
+                if candidate == 'refs/remotes/origin/HEAD':
+                    upstream = run('git', '-C', directory, 'symbolic-ref',
+                                   'refs/remotes/origin/HEAD').stdout.strip()
             break
     if revision is None:
         # A requested commit or ref may not have been included by normal clone.
@@ -227,6 +259,8 @@ def checkout_source(directory, name, ref):
         revision = run('git', '-C', directory, 'rev-parse', '--verify',
                        'FETCH_HEAD^{commit}').stdout.strip()
     run('git', '-C', directory, 'checkout', '-b', 'pack/' + name, revision)
+    if upstream:
+        run('git', '-C', directory, 'branch', '--set-upstream-to=' + upstream, 'pack/' + name)
     return revision
 
 
@@ -471,6 +505,7 @@ def create(args, settings):
         prepare_profile(args.name)
         shutil.copyfile(config, directory / 'runtime' / 'config.json')
         (directory / 'runtime' / 'config.json').chmod(0o600)
+        ensure_source_config(args.name)
         reserved = {r['port'] for r in records() if 'port' in r}
         first = int(settings['first_port'])
         while True:
@@ -616,7 +651,7 @@ Run ./pack COMMAND --help for command-specific options.''')
                        '-t', settings['image'], ROOT, capture=False).returncode
         # A fresh clone in a temporary container filesystem verifies the entire toolchain.
         return run('docker', 'run', '--rm', settings['image'], 'bash', '-lc',
-                   'gh --version && gh stack --help > /dev/null && fd --version && rg --version && cd /tmp && git clone -- "$1" hound && cd hound && make && make validate',
+                   'gh --version && gh stack --help > /dev/null && fd --version && rg --version && jq --version && vim --version && cd /tmp && git clone -- "$1" hound && cd hound && make && make validate',
                    'pack-image-verify', settings['source'],
                    capture=False).returncode
     if args.action == 'exec':
@@ -643,6 +678,7 @@ Run ./pack COMMAND --help for command-specific options.''')
         else:
             s = record(args.name)
             if args.action in ('start', 'open'):
+                ensure_source_config(s['name'])
                 info = container(s)
                 if not has_shared_auth(info):
                     raise RuntimeError(f'Session needs shared auth: ./pack stop {s["name"]}, then ./pack migrate-auth {s["name"]}')

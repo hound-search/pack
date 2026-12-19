@@ -15,6 +15,41 @@ _loader.exec_module(pack)
 
 
 class PackTests(unittest.TestCase):
+    def test_source_config_symlink_shares_runtime_file_and_stays_out_of_git(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
+            session = Path(directory) / 'sessions' / 'example'
+            source = session / 'source'
+            runtime = session / 'runtime'
+            runtime.mkdir(parents=True)
+            (runtime / 'config.json').write_text('{"mcp": true}\n')
+            pack.run('git', 'init', '--ref-format=files', source)
+            pack.ensure_source_config('example')
+            pack.ensure_source_config('example')
+            link = source / 'config.json'
+            self.assertEqual(os.readlink(link), '../runtime/config.json')
+            self.assertEqual(link.read_text(), '{"mcp": true}\n')
+            link.write_text('{"mcp": false}\n')
+            self.assertEqual((runtime / 'config.json').read_text(), '{"mcp": false}\n')
+            self.assertEqual(pack.run('git', '-C', source, 'status', '--porcelain').stdout, '')
+            exclude = (source / '.git/info/exclude').read_text()
+            self.assertEqual(exclude.splitlines().count('/config.json'), 1)
+
+    def test_source_config_does_not_replace_existing_or_tracked_file(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(pack, 'STATE', Path(directory)):
+            session = Path(directory) / 'sessions' / 'example'
+            source = session / 'source'
+            runtime = session / 'runtime'
+            runtime.mkdir(parents=True)
+            (runtime / 'config.json').write_text('{}')
+            pack.run('git', 'init', '--ref-format=files', source)
+            (source / 'config.json').write_text('existing config')
+            with self.assertRaisesRegex(RuntimeError, 'already exists'):
+                pack.ensure_source_config('example')
+            pack.run('git', '-C', source, 'add', 'config.json')
+            with self.assertRaisesRegex(RuntimeError, 'tracked source config'):
+                pack.ensure_source_config('example')
+            self.assertEqual((source / 'config.json').read_text(), 'existing config')
+
     def test_fresh_clones_use_latest_remote_head_and_resolve_remote_refs(self):
         # A file:// repository exercises Git transport without network access.
         with tempfile.TemporaryDirectory() as directory:
@@ -41,6 +76,8 @@ class PackTests(unittest.TestCase):
             hidden = commit('pull request')
             git('update-ref', 'refs/pull/123/head', hidden)
             git('checkout', 'main')
+            pack.run('git', '-C', root / 'initial', 'pull', '--ff-only')
+            self.assertEqual(pack.run('git', '-C', root / 'initial', 'rev-parse', 'HEAD').stdout.strip(), latest)
             for number, (ref, expected) in enumerate((('HEAD', latest), ('feature', feature),
                                                      ('v1', first), (feature, feature),
                                                      ('refs/pull/123/head', hidden))):
@@ -51,6 +88,12 @@ class PackTests(unittest.TestCase):
                                  f'pack/agent-{number}')
                 self.assertEqual(pack.run('git', '-C', destination, 'remote', 'get-url', 'origin').stdout.strip(),
                                  remote.as_uri())
+                tracking = pack.run('git', '-C', destination, 'config', '--get',
+                                    f'branch.pack/agent-{number}.merge', check=False)
+                if ref in ('HEAD', 'feature'):
+                    self.assertEqual(tracking.stdout.strip(), 'refs/heads/main' if ref == 'HEAD' else 'refs/heads/feature')
+                else:
+                    self.assertNotEqual(tracking.returncode, 0)
 
     def test_image_verification_clones_remote_without_local_source_mount(self):
         with patch.object(pack.sys, 'argv', ['pack', 'image', 'verify']), \
