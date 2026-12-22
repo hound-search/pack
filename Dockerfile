@@ -1,7 +1,7 @@
 FROM node:26-bookworm AS node
 FROM golang:1.27.1-bookworm
 COPY --from=node /usr/local/ /usr/local/
-ARG PI_VERSION=1.10.0
+ARG PI_VERSION=latest
 ARG GH_VERSION=2.108.0
 ARG GH_STACK_VERSION=0.3.0
 ARG TARGETARCH
