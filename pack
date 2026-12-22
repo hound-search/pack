@@ -6,30 +6,35 @@ import errno
 import fcntl
 import json
 import os
-from pathlib import Path
-import re
 import random
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / '.pack'
 LABEL = 'dev.hound.pack'
-ADJECTIVES = tuple('''amber bold bright brisk calm clever coral cosmic crisp curious
-    daring eager emerald gentle golden happy hazy jolly kind lively lucky lunar
-    mellow merry misty nimble patient quiet rapid silver steady sunny swift vivid
-    warm wild'''.split())
-NOUNS = tuple('''badger bear birch brook cedar comet crane dolphin eagle elm falcon
-    fern finch forest fox glacier heron hill island kestrel lake lark maple meadow
-    moon otter owl panda pine raven river robin sparrow star tiger willow wolf
-    wren'''.split())
+ADJECTIVES = (
+    'amber', 'bold', 'bright', 'brisk', 'calm', 'clever', 'coral', 'cosmic', 'crisp',
+    'curious', 'daring', 'eager', 'emerald', 'gentle', 'golden', 'happy', 'hazy',
+    'jolly', 'kind', 'lively', 'lucky', 'lunar', 'mellow', 'merry', 'misty', 'nimble',
+    'patient', 'quiet', 'rapid', 'silver', 'steady', 'sunny', 'swift', 'vivid', 'warm', 'wild',
+)
+NOUNS = (
+    'badger', 'bear', 'birch', 'brook', 'cedar', 'comet', 'crane', 'dolphin', 'eagle',
+    'elm', 'falcon', 'fern', 'finch', 'forest', 'fox', 'glacier', 'heron', 'hill',
+    'island', 'kestrel', 'lake', 'lark', 'maple', 'meadow', 'moon', 'otter', 'owl',
+    'panda', 'pine', 'raven', 'river', 'robin', 'sparrow', 'star', 'tiger', 'willow',
+    'wolf', 'wren',
+)
 
 
 def run(*args, capture=True, check=True, env=None):
-    result = subprocess.run([str(x) for x in args], text=True,
+    result = subprocess.run([str(x) for x in args], text=True, check=False,
                             env=env,
                             stdout=subprocess.PIPE if capture else None,
                             stderr=subprocess.PIPE if capture else None)
@@ -118,9 +123,10 @@ def ensure_source_config(name):
                   'config.json', check=False)
     if tracked.returncode == 0:
         raise RuntimeError(f'Refusing to replace tracked source config: {config}')
-    if config.exists() or config.is_symlink():
-        if not config.is_symlink() or os.readlink(config) != target:
-            raise RuntimeError(f'Source config already exists; leaving it unchanged: {config}')
+    if (config.exists() or config.is_symlink()) and (
+        not config.is_symlink() or os.readlink(config) != target
+    ):
+        raise RuntimeError(f'Source config already exists; leaving it unchanged: {config}')
     exclude = Path(run('git', '-C', source, 'rev-parse', '--git-path', 'info/exclude').stdout.strip())
     if not exclude.is_absolute():
         exclude = source / exclude
@@ -419,14 +425,14 @@ def attach(s, settings):
         else:
             print('Legacy shared Rex session retained; stop and start this agent to give it a dedicated session.')
     reuse = False
-    if s.get('window') and s.get('rex_session') == target:
-        if any(w.get('window_id', w.get('id')) == s['window'] for w in windows):
-            if s.get('shell_block'):
-                if not s.get('splits_balanced'):
-                    balance_rex(s)
-                print(f'Window already open: {s["window"]}')
-                return
-            reuse = True
+    if (s.get('window') and s.get('rex_session') == target
+            and any(w.get('window_id', w.get('id')) == s['window'] for w in windows)):
+        if s.get('shell_block'):
+            if not s.get('splits_balanced'):
+                balance_rex(s)
+            print(f'Window already open: {s["window"]}')
+            return
+        reuse = True
     command = ['docker', 'exec', '-it', '-w', '/session/source', s['container'],
                'pi', '--agent-dir', '/session/pi']
     if reuse:
@@ -492,8 +498,8 @@ def create(args, settings):
     run('docker', 'info')
     run('docker', 'image', 'inspect', settings['image'])
     directory.mkdir(parents=True, mode=0o700)
-    s = dict(name=args.name, container='hound-pack-' + args.name,
-             image=settings['image'], status='creating')
+    s = {'name': args.name, 'container': 'hound-pack-' + args.name,
+         'image': settings['image'], 'status': 'creating'}
     persist(s)
     try:
         clone_source(source, directory / 'source')
@@ -612,7 +618,10 @@ Run ./pack COMMAND --help for command-specific options.''')
                     'network access. Rebuilding does not update existing containers.')
     image.add_argument('operation', choices=['build', 'verify'],
                        help='build: build the image for your host user; verify: build Hound and run make validate')
+    image.add_argument('--force', action='store_true', help='Build the image without using Docker’s cache')
     args = parser.parse_args()
+    if args.action == 'image' and args.operation != 'build' and args.force:
+        image.error('--force is only supported with build')
     settings = json.loads((ROOT / 'pack.json').read_text())
     if args.action == 'zed':
         s = record(args.name)
@@ -640,7 +649,8 @@ Run ./pack COMMAND --help for command-specific options.''')
         return int(failed or not result or result.returncode != 0)
     if args.action == 'image':
         if args.operation == 'build':
-            return run('docker', 'build', '--build-arg', f'DEV_UID={os.getuid()}',
+            options = ['--no-cache'] if args.force else []
+            return run('docker', 'build', *options, '--build-arg', f'DEV_UID={os.getuid()}',
                        '--build-arg', f'DEV_GID={os.getgid()}',
                        '-t', settings['image'], ROOT, capture=False).returncode
         # A fresh clone in a temporary container filesystem verifies the entire toolchain.
@@ -651,12 +661,12 @@ Run ./pack COMMAND --help for command-specific options.''')
     if args.action == 'exec':
         s = record(args.name)
         container(s)
-        command = args.command
-        if command[:1] == ['--']:
-            command = command[1:]
-        if not command:
+        command_args: list[str] = args.command
+        if command_args[:1] == ['--']:
+            command_args = command_args[1:]
+        if not command_args:
             raise RuntimeError('Supply a command after --')
-        return run('docker', 'exec', '-i', '-w', '/session/source', s['container'], *command,
+        return run('docker', 'exec', '-i', '-w', '/session/source', s['container'], *command_args,
                    capture=False, check=False).returncode
     with locked():
         if args.action == 'new':

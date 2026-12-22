@@ -115,6 +115,16 @@ class PackTests(unittest.TestCase):
                 self.assertEqual(pack.run('git', '-C', destination, 'config', '--local',
                                           '--get', 'user.email').stdout.strip(), 'host@example.invalid')
 
+    def test_image_build_force_disables_docker_cache(self):
+        for options in ([], ['--force']):
+            with self.subTest(options=options), \
+                 patch.object(pack.sys, 'argv', ['pack', 'image', 'build', *options]), \
+                 patch.object(pack, 'run') as run:
+                run.return_value.returncode = 0
+                self.assertEqual(pack.main(), 0)
+                self.assertEqual(run.call_args.args[:2], ('docker', 'build'))
+                self.assertEqual('--no-cache' in run.call_args.args, bool(options))
+
     def test_image_verification_clones_remote_without_local_source_mount(self):
         with patch.object(pack.sys, 'argv', ['pack', 'image', 'verify']), \
              patch.object(pack, 'run') as run:

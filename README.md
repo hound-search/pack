@@ -66,6 +66,8 @@ To sign in to GitHub again on its own, run `./pack login --github-only`.
 
 This builds the Docker image for your machine with Hound's development tools and your user's UID and GID, so agents can access their files on your machine.
 
+To rebuild the image without using Docker's build cache, run `./pack image build --force`.
+
 Optionally, verify the image by building a fresh Hound checkout and running its validation suite.
 
 ```sh
