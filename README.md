@@ -117,6 +117,7 @@ Use the agent's name to manage it from your machine. Run `./pack list` to find t
 | `./pack new fix-search` | Create another agent. |
 | `./pack list` | List existing agents. |
 | `./pack exec fix-search -- make validate` | Run validation inside a running agent. |
+| `./pack exec -t fix-search -- bash -l` | Open an interactive shell with a TTY (`--tty` also works). |
 | `./pack zed fix-search` | Open its source in your local Zed editor (requires the `zed` CLI). |
 | `./pack stop fix-search` | Stop the container and close its Rex window, keeping its files. |
 | `./pack start fix-search` | Restart the container and reopen its Rex window. |
