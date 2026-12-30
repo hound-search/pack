@@ -2,6 +2,7 @@ FROM node:26-bookworm AS node
 FROM golang:1.27.1-bookworm
 COPY --from=node /usr/local/ /usr/local/
 ARG PI_VERSION=latest
+ARG CHROME_DEVTOOLS_MCP_VERSION=1.10.1
 ARG GH_VERSION=2.108.0
 ARG GH_STACK_VERSION=0.3.0
 ARG TARGETARCH
@@ -9,7 +10,7 @@ ARG DEV_UID=1000
 ARG DEV_GID=1000
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash build-essential ca-certificates curl fd-find git jq openssh-client ripgrep rsync \
-    subversion mercurial brz tini python3 vim \
+    subversion mercurial brz tini python3 vim chromium fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && archive="gh_${GH_VERSION}_linux_${TARGETARCH}.tar.gz" \
@@ -22,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -f "/tmp/${archive}" /tmp/gh-checksums.txt /tmp/gh-selected-checksum.txt \
     && git config --system credential.https://github.com.helper '!gh auth git-credential' \
     && git config --system credential.https://gist.github.com.helper '!gh auth git-credential' \
-    && npm install -g @earendil-works/pi-coding-agent@${PI_VERSION} \
+    && npm install -g @earendil-works/pi-coding-agent@${PI_VERSION} chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION} \
     && groupadd --force --gid ${DEV_GID} developer \
     && useradd --create-home --uid ${DEV_UID} --gid ${DEV_GID} --shell /bin/bash developer \
     && mkdir -p /session && chown developer:developer /session
@@ -47,7 +48,8 @@ ENV XDG_DATA_HOME=/home/developer/.local/share
 ENV PATH=/home/developer/.local/bin:/usr/local/go/bin:/home/developer/go/bin:/usr/local/bin:/usr/bin:/bin
 USER developer
 RUN gh stack --help > /dev/null && gh stack alias && gs --help > /dev/null \
-    && fd --version && rg --version && jq --version && vim --version
+    && fd --version && rg --version && jq --version && vim --version \
+    && chromium --version && chrome-devtools-mcp --version && pi mcp --help
 WORKDIR /session/source
 EXPOSE 6080
 ENTRYPOINT ["/usr/bin/tini", "--"]

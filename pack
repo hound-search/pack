@@ -204,11 +204,18 @@ def prepare_profile(name):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / 'auth.json'
     target = '/pack-auth/auth.json'
-    if path.is_symlink() and os.readlink(path) == target:
-        return
-    if path.exists() or path.is_symlink():
-        raise RuntimeError(f'Unexpected credential file: {path}')
-    path.symlink_to(target)
+    if not (path.is_symlink() and os.readlink(path) == target):
+        if path.exists() or path.is_symlink():
+            raise RuntimeError(f'Unexpected credential file: {path}')
+        path.symlink_to(target)
+    config = directory / 'mcp.json'
+    if not config.exists() and not config.is_symlink():
+        save(config, {'mcpServers': {'chrome-devtools': {
+            'command': '/usr/local/bin/chrome-devtools-mcp',
+            # Docker's default profile blocks Chromium's nested sandbox namespaces.
+            'args': ['--executable-path=/usr/bin/chromium', '--headless', '--isolated',
+                     '--no-usage-statistics', '--chrome-arg=--no-sandbox'],
+        }}})
 
 
 def has_shared_auth(info):

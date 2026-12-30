@@ -269,7 +269,11 @@ class PackTests(unittest.TestCase):
             profile.mkdir(parents=True)
             (profile / 'settings.json').write_text('{}')
             pack.prepare_profile('example')
+            mcp = profile / 'mcp.json'
+            self.assertIn('chrome-devtools', json.loads(mcp.read_text())['mcpServers'])
+            mcp.write_text('{"mcpServers": {}}\n')
             pack.prepare_profile('example')
+            self.assertEqual(mcp.read_text(), '{"mcpServers": {}}\n')
             self.assertEqual(os.readlink(profile / 'auth.json'), '/pack-auth/auth.json')
             self.assertEqual((profile / 'settings.json').read_text(), '{}')
 
