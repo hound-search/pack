@@ -602,6 +602,8 @@ Run ./pack COMMAND --help for command-specific options.''')
         if action == 'remove':
             sub.add_argument('--purge', action='store_true', help='Also delete source and conversations (shared login is retained)')
         if action == 'exec':
+            sub.add_argument('-t', '--tty', action='store_true',
+                             help='Allocate a pseudo-TTY (requires a terminal)')
             sub.add_argument('command', nargs=argparse.REMAINDER, metavar='COMMAND',
                              help='Command and arguments after -- (container must be running)')
     command('list', 'List agent names, container status and local ports')
@@ -666,7 +668,8 @@ Run ./pack COMMAND --help for command-specific options.''')
             command_args = command_args[1:]
         if not command_args:
             raise RuntimeError('Supply a command after --')
-        return run('docker', 'exec', '-i', '-w', '/session/source', s['container'], *command_args,
+        return run('docker', 'exec', '-it' if args.tty else '-i', '-w', '/session/source',
+                   s['container'], *command_args,
                    capture=False, check=False).returncode
     with locked():
         if args.action == 'new':
