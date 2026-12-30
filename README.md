@@ -108,6 +108,12 @@ This builds Hound and starts the server using the agent's configuration. Open th
 
 Allow time for the initial indexing to complete. Press Ctrl-C in the shell to stop Hound.
 
+New agents have Chrome DevTools MCP configured in Pi. After starting Hound, ask Pi to open `http://127.0.0.1:6080` and inspect the console or take a screenshot. Use `/mcp` in Pi to inspect the server's status.
+
+Chromium runs headlessly with a temporary profile. Docker blocks the nested namespaces Chromium's sandbox needs, so the browser runs with `--no-sandbox` inside the existing agent container. Use it with trusted development pages.
+
+If you already built the image before this feature was added, run `./pack image build` before creating an agent. Existing containers keep their original image.
+
 ## Working with agents
 
 Use the agent's name to manage it from your machine. Run `./pack list` to find the names, container status and local web ports of your agents.
