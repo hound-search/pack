@@ -441,7 +441,7 @@ def attach(s, settings):
             return
         reuse = True
     command = ['docker', 'exec', '-it', '-w', '/session/source', s['container'],
-               'pi', '--agent-dir', '/session/pi']
+               'pi', '--agent-dir', '/session/pi', '--approve']
     if reuse:
         pass
     elif target:
